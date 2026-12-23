@@ -5061,6 +5061,12 @@
     ],
     "sqlState" : "22023"
   },
+  "INVALID_FULL_REFRESH_SELECTION" : {
+    "message" : [
+      "Cannot fully refresh <refreshedTables> because the streaming flows <streamingFlows> read from them and are not fully refreshed, so their checkpoints would point into the previous contents of those tables. Add <readerDatasets> to the full refresh selection, or fully refresh all datasets."
+    ],
+    "sqlState" : "42000"
+  },
   "INVALID_GENERATED_COLUMN_EXPRESSION" : {
     "message" : [
       "Cannot analyze the generation expression <expression> for column <columnName> in table <tableName>: <reason>"

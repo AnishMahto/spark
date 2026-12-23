@@ -49,6 +49,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
     // Reject FILE columns that a table cannot store before State.reset rolls any checkpoint, so a
     // rejected update leaves every table and checkpoint as it was.
     DatasetManager.validateFileTypeUsage(resolvedGraph, context)
+    State.validateStreamingReadersOfFullRefresh(resolvedGraph, context)
     if (context.fullRefreshTables.nonEmpty) {
       State.reset(resolvedGraph, context)
     }

@@ -17,16 +17,19 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import scala.util.Try
+
 import org.apache.hadoop.fs.Path
 
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.catalyst.TableIdentifier
 
 object State extends Logging {
 
   /**
-   * The tables that a full refresh rewrites: the selected tables that are resettable, or every
-   * resettable table for a full graph update.
+   * The tables that a full refresh rewrites. An explicitly selected table that is not resettable is
+   * an error, while a full graph update skips the tables that are not resettable.
    * @param graph The graph to reset.
    * @param env The current update context.
    */
@@ -77,6 +80,85 @@ object State extends Logging {
       env: PipelineUpdateContext): Seq[ResolvedFlow] = {
     tablesToReset(graph, env).flatMap(t => graph.resolvedFlowsTo(t.identifier)) ++
     sinksToReset(graph, env).flatMap(s => graph.resolvedFlowsTo(s.identifier))
+  }
+
+  /**
+   * The tables that `flow` reads as a stream, from its analyzed plan. Analysis can keep the CTE
+   * definitions that the query does not reference, so only the definitions that a reference reaches
+   * count.
+   */
+  private def streamedTables(flow: ResolvedFlow): Set[TableIdentifier] =
+    FlowAnalysis.streamedPipelineTableReads(flow.df.logicalPlan)
+
+  /**
+   * Whether the checkpoint version that `flow` resumes from holds saved offsets. The version is the
+   * highest numbered one under the flow's checkpoint directory, as in
+   * [[SystemMetadata.getLatestCheckpointDir]]. An update can roll a checkpoint and fail before the
+   * flow starts, which leaves an empty version, and the flow then resumes with no offsets. Unlike
+   * [[FlowSystemMetadata.latestCheckpointLocationOpt]], this reads the directories and creates
+   * none.
+   */
+  private def hasSavedOffsets(
+      flow: ResolvedFlow,
+      env: PipelineUpdateContext,
+      graph: DataflowGraph): Boolean =
+    FlowSystemMetadata(env, flow, graph).flowCheckpointsDirOpt().exists { root =>
+      val fs = root.getFileSystem(env.spark.sessionState.newHadoopConf())
+      val versions = if (fs.exists(root)) {
+        fs.listStatus(root).toSeq.filter(v => Try(v.getPath.getName.toInt).isSuccess)
+      } else {
+        Seq.empty
+      }
+      versions.sortBy(_.getPath.getName.toInt).lastOption.exists { latest =>
+        val offsets = new Path(latest.getPath, "offsets")
+        // The offset log names a batch file by its number. Temporary files are not saved offsets.
+        fs.exists(offsets) &&
+          fs.listStatus(offsets).exists(f => Try(f.getPath.getName.toLong).isSuccess)
+      }
+    }
+
+  /**
+   * Rejects a full refresh that rewrites a table which a streaming flow with a checkpoint reads,
+   * unless that flow's destination is also fully refreshed. The flow's checkpoint records offsets
+   * into the previous contents of the table. An update that does not fully refresh the flow's
+   * destination does not reset that checkpoint, so the next update would read the rewritten table
+   * from stale offsets. Runs before any checkpoint rolls, so a rejected update leaves every table
+   * and checkpoint as it was.
+   * @param graph The resolved graph for the update.
+   * @param env The current update context.
+   */
+  def validateStreamingReadersOfFullRefresh(
+      graph: DataflowGraph,
+      env: PipelineUpdateContext): Unit = {
+    val tables = tablesToReset(graph, env)
+    if (tables.nonEmpty) {
+      val refreshedTableIds = tables.map(_.identifier).toSet
+      val resetDestinationIds =
+        (tables.map(_.identifier) ++ sinksToReset(graph, env).map(_.identifier)).toSet
+      // A flow whose resumed checkpoint version has no offsets has not read a table, so its next
+      // run reads the rewritten table from the start. Only saved offsets go stale on a rewrite.
+      val unresetReaders = graph.materializedFlows.flatMap { flow =>
+        val readRefreshed = streamedTables(flow).intersect(refreshedTableIds)
+        val stale = !resetDestinationIds.contains(flow.destinationIdentifier) &&
+          readRefreshed.nonEmpty &&
+          hasSavedOffsets(flow, env, graph)
+        if (stale) Some(flow -> readRefreshed) else None
+      }
+      if (unresetReaders.nonEmpty) {
+        val readRefreshedTables = unresetReaders.flatMap(_._2).distinct.map(_.quotedString).sorted
+        val readerFlows = unresetReaders.map(_._1.identifier.quotedString).sorted
+        val readerDatasets =
+          unresetReaders.map(_._1.destinationIdentifier.quotedString).distinct.sorted
+        throw new AnalysisException(
+          "INVALID_FULL_REFRESH_SELECTION",
+          Map(
+            "refreshedTables" -> readRefreshedTables.mkString(", "),
+            "streamingFlows" -> readerFlows.mkString(", "),
+            "readerDatasets" -> readerDatasets.mkString(", ")
+          )
+        )
+      }
+    }
   }
 
   /**

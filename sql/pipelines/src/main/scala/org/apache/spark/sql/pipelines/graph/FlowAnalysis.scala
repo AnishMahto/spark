@@ -17,12 +17,18 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import scala.collection.mutable
 import scala.util.Try
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.{AliasIdentifier, TableIdentifier}
 import org.apache.spark.sql.catalyst.analysis.{CTESubstitution, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  CTERelationDef,
+  CTERelationRef,
+  LogicalPlan,
+  SubqueryAlias
+}
 import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.catalyst.trees.TreePattern.UNRESOLVED_RELATION
 import org.apache.spark.sql.classic.{DataFrame, DataFrameReader, Dataset, DataStreamReader, SparkSession}
@@ -110,6 +116,33 @@ object FlowAnalysis {
   private[sql] def withPipelineTableRead(from: LogicalPlan, to: LogicalPlan): LogicalPlan = {
     pipelineTableRead(from).foreach(to.setTagValue(PIPELINE_TABLE_READ_TAG, _))
     to
+  }
+
+  /**
+   * Returns the identifiers of the tables of the pipeline that `plan` reads as a stream, including
+   * the ones that a view in the plan reads. Analysis can keep CTE definitions that no reference
+   * reaches, so the traversal follows only the definitions that a reference reaches, and a read in
+   * an unreferenced definition is not returned.
+   */
+  private[sql] def streamedPipelineTableReads(plan: LogicalPlan): Set[TableIdentifier] = {
+    val cteDefs = plan.collectWithSubqueries { case d: CTERelationDef => d }
+      .map(d => d.id -> d)
+      .toMap
+    val reads = mutable.Set.empty[TableIdentifier]
+    val visitedCtes = mutable.Set.empty[Long]
+    def visit(node: LogicalPlan): Unit = node match {
+      // A CTE's definition runs only where the query references it. Analysis keeps the definitions
+      // that the query does not use, and their reads are not part of the plan that executes.
+      case _: CTERelationDef =>
+      case ref: CTERelationRef =>
+        if (visitedCtes.add(ref.cteId)) cteDefs.get(ref.cteId).foreach(d => visit(d.child))
+      case _ =>
+        if (node.isStreaming) node.getTagValue(PIPELINE_TABLE_READ_TAG).foreach(reads += _)
+        node.children.foreach(visit)
+        node.subqueries.foreach(visit)
+    }
+    visit(plan)
+    reads.toSet
   }
 
   /**
