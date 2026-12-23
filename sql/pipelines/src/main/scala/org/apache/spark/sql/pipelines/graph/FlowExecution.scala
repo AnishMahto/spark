@@ -17,10 +17,12 @@
 
 package org.apache.spark.sql.pipelines.graph
 
-import java.util.concurrent.ThreadPoolExecutor
+import java.util.UUID
+import java.util.concurrent.{CancellationException, ThreadPoolExecutor, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.Duration
 import scala.util.control.NonFatal
 
 import org.apache.spark.internal.{Logging, LogKeys}
@@ -167,7 +169,7 @@ trait FlowExecution {
   def destination: Output
 
   /** Whether this `FlowExecution` has been stopped. Set by `FlowExecution.stop()`. */
-  private val stopped: AtomicBoolean = new AtomicBoolean(false)
+  protected val stopped: AtomicBoolean = new AtomicBoolean(false)
 }
 
 object FlowExecution {
@@ -198,7 +200,16 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
   /** Starts a stream and returns its streaming query. */
   protected def startStream(): StreamingQuery
 
-  private var _streamingQuery: Option[StreamingQuery] = None
+  @volatile private var _streamingQuery: Option[StreamingQuery] = None
+
+  /** Stops the stream, waiting for it up to the termination timeout. */
+  override def stop(): Unit = {
+    super.stop()
+    _streamingQuery.foreach { query =>
+      val timeoutMs = spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
+      ThreadUtils.awaitResult(Future(query.stop()), Duration(timeoutMs, TimeUnit.MILLISECONDS))
+    }
+  }
 
   /** Visible for testing */
   def getStreamingQuery: StreamingQuery =
@@ -261,28 +272,57 @@ class BatchTableWrite(
   override final def isStreaming: Boolean = false
   override def getOrigin: QueryOrigin = flow.origin
 
+  private val jobTag = s"sdp-flow-${UUID.randomUUID()}"
+
+  @volatile private var write: Option[Future[Unit]] = None
+
+  /** Cancels the write's jobs until it ends, up to the termination timeout. */
+  override def stop(): Unit = {
+    super.stop()
+    val timeoutMs = spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    // The write can submit a job after an earlier cancel, so one cancel is not enough.
+    while (write.exists(!_.isCompleted)) {
+      if (System.nanoTime() > deadline) {
+        throw new TimeoutException(s"Failed to stop the write of flow $identifier.")
+      }
+      spark.sparkContext.cancelJobsWithTag(jobTag)
+      Thread.sleep(math.max(math.min(100L, (deadline - System.nanoTime()) / 1000000L), 1L))
+    }
+  }
+
   def executeInternal(): Future[Unit] = {
     SparkSessionUtils.withSqlConf(spark, sqlConf.toList: _*) {
       updateContext.flowProgressEventLogger.recordRunning(flow = flow)
       val data = graph.reanalyzeFlow(flow, sessionCaseSensitive).df
-      Future {
-        val dataFrameWriter = data.write
-        destination.format.foreach(dataFrameWriter.format)
+      val future = Future {
+        // Job tags are per thread, and this thread runs other flows later.
+        spark.sparkContext.addJobTag(jobTag)
+        try {
+          // Fails rather than succeeds, so that a flow stopped before it writes ends as STOPPED.
+          if (stopped.get()) throw new CancellationException(s"Flow $identifier was stopped.")
+          val dataFrameWriter = data.write
+          destination.format.foreach(dataFrameWriter.format)
 
-        // In "append" mode with saveAsTable, partition/cluster columns must be specified in query
-        // because the format and options of the existing table is used, and the table could
-        // have been created with partition columns.
-        destination.clusterCols.foreach { clusterCols =>
-          dataFrameWriter.clusterBy(clusterCols.head, clusterCols.tail: _*)
-        }
-        destination.partitionCols.foreach { partitionCols =>
-          dataFrameWriter.partitionBy(partitionCols: _*)
-        }
+          // In "append" mode with saveAsTable, partition/cluster columns must be specified in query
+          // because the format and options of the existing table is used, and the table could
+          // have been created with partition columns.
+          destination.clusterCols.foreach { clusterCols =>
+            dataFrameWriter.clusterBy(clusterCols.head, clusterCols.tail: _*)
+          }
+          destination.partitionCols.foreach { partitionCols =>
+            dataFrameWriter.partitionBy(partitionCols: _*)
+          }
 
-        dataFrameWriter
-          .mode("append")
-          .saveAsTable(destination.identifier.unquotedString)
+          dataFrameWriter
+            .mode("append")
+            .saveAsTable(destination.identifier.unquotedString)
+        } finally {
+          spark.sparkContext.removeJobTag(jobTag)
+        }
       }
+      write = Some(future)
+      future
     }
   }
 }
