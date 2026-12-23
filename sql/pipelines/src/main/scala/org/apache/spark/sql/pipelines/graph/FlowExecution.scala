@@ -28,6 +28,7 @@ import org.apache.spark.sql.{Dataset, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.autocdc.{
   Scd1BatchProcessor,
   Scd1ForeachBatchHandler,
@@ -266,25 +267,34 @@ class BatchTableWrite(
       updateContext.flowProgressEventLogger.recordRunning(flow = flow)
       val data = graph.reanalyzeFlow(flow, sessionCaseSensitive).df
       Future {
-        val dataFrameWriter = data.write
-        destination.format.foreach(dataFrameWriter.format)
-
-        // In "append" mode with saveAsTable, partition/cluster columns must be specified in query
-        // because the format and options of the existing table is used, and the table could
-        // have been created with partition columns.
-        destination.clusterCols.foreach { clusterCols =>
-          dataFrameWriter.clusterBy(clusterCols.head, clusterCols.tail: _*)
+        // Overwrites the view's rows in one write, so a second write in the same run replaces the
+        // first one's rows instead of appending to them. insertInto matches columns by position, so
+        // the rows are first reconciled to the table's schema by name, as the append this replaces
+        // did. DataFrameWriterV2 is not used because it cannot write to V1 session-catalog tables.
+        BatchTableWrite.overwriteLock.synchronized {
+          // Static partition overwrite replaces every partition, including under a session that
+          // sets dynamic mode.
+          SparkSessionUtils.withSqlConf(
+            spark,
+            SQLConf.PARTITION_OVERWRITE_MODE.key -> SQLConf.PartitionOverwriteMode.STATIC.toString
+          ) {
+            val tableSchema = spark.table(destination.identifier.unquotedString).schema
+            data.to(tableSchema).write
+              .mode("overwrite")
+              .insertInto(destination.identifier.unquotedString)
+          }
         }
-        destination.partitionCols.foreach { partitionCols =>
-          dataFrameWriter.partitionBy(partitionCols: _*)
-        }
-
-        dataFrameWriter
-          .mode("append")
-          .saveAsTable(destination.identifier.unquotedString)
       }
     }
   }
+}
+
+object BatchTableWrite {
+  /**
+   * Serializes materialized view overwrites. The static partition overwrite mode is a session
+   * setting, so overlapping overwrites could save and restore it in the wrong order and leak it.
+   */
+  private val overwriteLock = new Object
 }
 
 /** A `StreamingFlowExecution` that writes a streaming `DataFrame` to a `Sink`. */
