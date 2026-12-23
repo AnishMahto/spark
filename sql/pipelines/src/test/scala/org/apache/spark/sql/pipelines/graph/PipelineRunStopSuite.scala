@@ -19,6 +19,7 @@ package org.apache.spark.sql.pipelines.graph
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 
+import scala.concurrent.duration.Duration
 import scala.util.Try
 
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
@@ -27,7 +28,9 @@ import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.common.RunState
 import org.apache.spark.sql.pipelines.logging.{PipelineEvent, RunProgress}
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
+import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.util.ThreadUtils
 
 object PipelineRunStopSuite {
 
@@ -91,6 +94,15 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     while (thread == null || thread.getState != Thread.State.TIMED_WAITING) {
       assert(System.nanoTime() < deadline, "The thread never reached a timed wait.")
       Thread.sleep(5)
+    }
+  }
+
+  /** Polls until the condition holds, and fails the test with the message after a minute. */
+  private def awaitCondition(message: String)(condition: => Boolean): Unit = {
+    val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1)
+    while (!condition) {
+      assert(System.nanoTime() < deadline, message)
+      Thread.sleep(10)
     }
   }
 
@@ -273,10 +285,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("stopPipeline returns while the terminal callback calls executionStarted") {
+    resetGate()
     val input = newStreamingInput()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable("plain_stream", query = Option(dfFlowFunc(input.toDF())))
-    }
+    val pipelineDef = streamingPipeline(input, "blocked_stream")
     @volatile var startedFromCallback: Option[Boolean] = None
     val updateContext = new TestPipelineUpdateContext(
       spark,
@@ -294,6 +305,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
     withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "2000") {
       updateContext.pipelineExecution.startPipeline()
+      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
       val (stopper, stopError) = runInThread(updateContext.pipelineExecution.stopPipeline())
       stopper.join(60 * 1000)
 
@@ -301,6 +313,66 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(stopError.get() == null, s"stopPipeline() failed: ${stopError.get()}")
       assert(startedFromCallback == Some(true), "The terminal callback did not run.")
     }
+  }
+
+  test("stopping a run stops its streaming queries") {
+    resetGate()
+    val input = newStreamingInput()
+    val pipelineDef = streamingPipeline(input, "blocked_stream")
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    updateContext.pipelineExecution.startPipeline()
+    // The UDF keeps the query active, since a triggered stream would otherwise finish on its own.
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+    assert(spark.streams.active.nonEmpty, "The stream is not active before the stop.")
+
+    updateContext.pipelineExecution.stopPipeline()
+
+    assert(
+      spark.streams.active.isEmpty,
+      s"Streams are still active after the stop: ${spark.streams.active.map(_.name).toSeq}"
+    )
+  }
+
+  test("stopping a run cancels its running batch job") {
+    resetGate()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "blocked_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
+      )
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    updateContext.pipelineExecution.startPipeline()
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The batch job never started.")
+
+    updateContext.pipelineExecution.stopPipeline()
+
+    awaitCondition("The batch job is still running after the stop.")(
+      spark.sparkContext.statusTracker.getActiveJobIds().isEmpty
+    )
+  }
+
+  test("a stop before a batch write begins prevents the write") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView("unstarted_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+    val resolvedGraph =
+      updateContext.unresolvedGraph.resolve(caseSensitive).validate(caseSensitive)
+    val initializedGraph = DatasetManager.materializeDatasets(resolvedGraph, updateContext)
+    val flow = initializedGraph.resolvedFlow(fullyQualifiedIdentifier("unstarted_mv"))
+    val execution = new FlowPlanner(initializedGraph, updateContext, _ => Trigger.AvailableNow())
+      .plan(flow)
+
+    execution.stop()
+    execution.executeAsync()
+    val result = ThreadUtils.awaitResult(execution.getFuture, Duration(60, TimeUnit.SECONDS))
+
+    val tableName = fullyQualifiedIdentifier("unstarted_mv").unquotedString
+    val rows = if (spark.catalog.tableExists(tableName)) spark.table(tableName).count() else 0L
+    assert(rows == 0L, s"The write ran after a stop that came before it began: $rows rows.")
+    assert(result == ExecutionResult.STOPPED, s"The flow that did not write ended as $result.")
   }
 
   test("stopPipeline returns while a run is executing") {
