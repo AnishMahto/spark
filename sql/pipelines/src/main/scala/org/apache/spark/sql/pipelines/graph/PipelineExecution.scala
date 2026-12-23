@@ -49,11 +49,17 @@ class PipelineExecution(context: PipelineUpdateContext) {
     // Reject FILE columns that a table cannot store before State.reset rolls any checkpoint, so a
     // rejected update leaves every table and checkpoint as it was.
     DatasetManager.validateFileTypeUsage(resolvedGraph, context)
+    // Creates the missing tables that only a catalog can decide, then decides them, all before
+    // State.reset rolls any checkpoint.
+    val tablesCreatedEarly =
+      DatasetManager.createMissingSharedTables(resolvedGraph, context)
+    DatasetManager.validateNoSharedFileSinkTables(resolvedGraph, context)
     if (context.fullRefreshTables.nonEmpty) {
       State.reset(resolvedGraph, context)
     }
 
-    val initializedGraph = DatasetManager.materializeDatasets(resolvedGraph, context)
+    val initializedGraph =
+      DatasetManager.materializeDatasets(resolvedGraph, context, tablesCreatedEarly)
 
     // Execute the graph.
     graphExecution = Some(
@@ -112,7 +118,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
   }
 
   private def resolveGraph(): DataflowGraph = {
-    try {
+    val resolvedGraph = try {
       val sessionCaseSensitive = context.spark.sessionState.conf.caseSensitiveAnalysis
       context.unresolvedGraph.resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
     } catch {
@@ -120,6 +126,9 @@ class PipelineExecution(context: PipelineUpdateContext) {
         handleInvalidPipeline(e)
         throw e
     }
+    // Checked here rather than in `validate`, which graph-only callers use without a session.
+    DatasetManager.validateNoSharedFileSinkTables(resolvedGraph, context)
+    resolvedGraph
   }
 
   /** Waits for the execution to complete. */

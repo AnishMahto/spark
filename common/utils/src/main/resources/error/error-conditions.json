@@ -9375,7 +9375,7 @@
   },
   "STREAMING_TABLE_WITH_MULTIPLE_FLOWS_IN_FILE_FORMAT" : {
     "message" : [
-      "Invalid destination <tableName> with multiple flows: <flows>. The table's format <format> is a file format, and streaming flows that write to a file format share one commit log for the table. A flow can then have its rows silently dropped by the committed batches of another flow. Write each streaming flow to its own table, or to a table whose format is not a file format."
+      "Invalid destination <tableName> with multiple flows: <flows>. The table's format <format> is a file format. A file sink supports only one streaming query per output path, because the writers share the table's _spark_metadata log. Use a transactional table format, such as Delta or Iceberg, for a table that several streaming flows write."
     ],
     "sqlState" : "42000"
   },

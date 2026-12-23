@@ -24,7 +24,12 @@ import org.apache.spark.SparkException
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.catalyst.analysis.{NoSuchTableException, PersistedView, Resolver}
+import org.apache.spark.sql.catalyst.analysis.{
+  NoSuchTableException,
+  PersistedView,
+  Resolver,
+  TableAlreadyExistsException
+}
 import org.apache.spark.sql.catalyst.catalog.ClusterBySpec
 import org.apache.spark.sql.catalyst.util.{FileTypeColumnUsage, TypeUtils}
 import org.apache.spark.sql.classic.SparkSession
@@ -32,21 +37,37 @@ import org.apache.spark.sql.connector.catalog.{
   CatalogV2Util,
   Identifier,
   SupportsRowLevelOperations,
+  SupportsWrite,
   Table => V2Table,
+  TableCapability,
   TableCatalog,
   TableChange,
-  TableInfo
+  TableInfo,
+  TableProvider,
+  V1Table,
+  V2TableWithV1Fallback
 }
 import org.apache.spark.sql.connector.catalog.CatalogV2Util.v2ColumnsToStructType
 import org.apache.spark.sql.connector.expressions.{ClusterByTransform, Expressions, Transform}
 import org.apache.spark.sql.execution.command.CreateViewCommand
+import org.apache.spark.sql.execution.datasources.{DataSource, FileFormat}
+import org.apache.spark.sql.execution.datasources.v2.FileDataSourceV2
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.pipelines.common.FlowStatus
 import org.apache.spark.sql.pipelines.graph.QueryOrigin.ExceptionHelpers
+import org.apache.spark.sql.pipelines.logging.{
+  ConstructPipelineEvent,
+  EventLevel,
+  FlowProgress,
+  PipelineEventOrigin
+}
 import org.apache.spark.sql.pipelines.util.{
   PipelinesCatalogUtils,
   SchemaInferenceUtils,
   SchemaMergingUtils
 }
 import org.apache.spark.sql.pipelines.util.SchemaInferenceUtils.diffSchemas
+import org.apache.spark.sql.sources.StreamSinkProvider
 import org.apache.spark.sql.types.{FileType, StructField, StructType}
 
 /**
@@ -83,7 +104,8 @@ object DatasetManager extends Logging {
    */
   def materializeDatasets(
       resolvedDataflowGraph: DataflowGraph,
-      context: PipelineUpdateContext
+      context: PipelineUpdateContext,
+      tablesCreatedEarly: Set[TableIdentifier] = Set.empty
   ): DataflowGraph = {
     val (_, refreshTableIdentsSet, fullRefreshTableIdentsSet) = {
       constructFullRefreshSet(resolvedDataflowGraph.tables, context)
@@ -126,15 +148,20 @@ object DatasetManager extends Logging {
                     PipelinesCatalogUtils.resolveTableCatalog(context.spark, spec.identifier)
                   loadTableIfExists(auxCatalog, auxId)
                 }
-                val (tableWithMaterializationMetadata, catalogTableEntity) = materializeTable(
-                  resolvedDataflowGraph = resolvedDataflowGraph,
-                  table = table,
-                  inferredSchemas = inferredSchemas,
-                  isFullRefresh = isFullRefresh,
-                  auxiliaryTableSpecOpt = auxiliaryTableSpecOpt,
-                  existingAuxiliaryTable = existingAuxiliaryTable,
-                  context = context
-                )
+                val (tableWithMaterializationMetadata, catalogTableEntity) =
+                  if (tablesCreatedEarly.contains(table.identifier)) {
+                    materializedAfterCreate(table, context)
+                  } else {
+                    materializeTable(
+                      resolvedDataflowGraph = resolvedDataflowGraph,
+                      table = table,
+                      inferredSchemas = inferredSchemas,
+                      isFullRefresh = isFullRefresh,
+                      auxiliaryTableSpecOpt = auxiliaryTableSpecOpt,
+                      existingAuxiliaryTable = existingAuxiliaryTable,
+                      context = context
+                    )
+                  }
                 // Auxiliary tables' lifecycle should follow the table that it is complementary to.
                 // If this table has any auxiliary tables, validate the target can host them and
                 // materialize/full-refresh them accordingly.
@@ -334,6 +361,234 @@ object DatasetManager extends Logging {
         case NonFatal(e) =>
           throw TableMaterializationException(table.displayName, cause = e.addOrigin(table.origin))
       }
+    }
+  }
+
+  /**
+   * Rejects a table that more than one flow writes to when at least one of those flows is streaming
+   * and the table is written through `FileStreamSink`. Each such flow commits to the table's
+   * `_spark_metadata` log with its own batch ids, and `FileStreamSink` skips a batch id at or below
+   * the latest id in that log whichever query committed it, so the rows of a flow that is behind
+   * another flow are dropped.
+   *
+   * Only the tables that this update refreshes are checked, because only their flows run. A table
+   * that does not exist yet is decided once `createMissingSharedTables` has created it. This check
+   * runs before the checkpoints are reset and before any table is materialized, so a rejected start
+   * leaves existing data and checkpoints as they were.
+   */
+  def validateNoSharedFileSinkTables(
+      resolvedDataflowGraph: DataflowGraph,
+      context: PipelineUpdateContext): Unit = {
+    val (_, refreshTableIdents, fullRefreshTableIdents) =
+      constructFullRefreshSet(resolvedDataflowGraph.tables, context)
+    val selected = (refreshTableIdents ++ fullRefreshTableIdents).toSet
+    resolvedDataflowGraph.resolvedFlowsTo.foreach { case (tableIdentifier, flows) =>
+      val hasStreamingFlow = flows.exists(_.isInstanceOf[StreamingFlow])
+      if (selected.contains(tableIdentifier) && flows.size > 1 && hasStreamingFlow) {
+        resolvedDataflowGraph.table.get(tableIdentifier).foreach { table =>
+          fileFormatOf(table, context).foreach { case (format, kind) =>
+            kind match {
+              case FileSinkKind.Definite =>
+                throw new AnalysisException(
+                  errorClass = "STREAMING_TABLE_WITH_MULTIPLE_FLOWS_IN_FILE_FORMAT",
+                  messageParameters = Map(
+                    "tableName" -> tableIdentifier.unquotedString,
+                    "flows" -> flows.map(_.displayName).sorted.mkString(", "),
+                    "format" -> format
+                  )
+                )
+              case FileSinkKind.Hybrid =>
+                warnUndeterminedSink(tableIdentifier, format, flows, context)
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /**
+   * Warns that the sink of a table could not be determined, because its format is also a table or
+   * streaming sink provider. The update still runs, as it would have run without this check.
+   */
+  private def warnUndeterminedSink(
+      tableIdentifier: TableIdentifier,
+      format: String,
+      flows: Seq[ResolvedFlow],
+      context: PipelineUpdateContext): Unit = {
+    val message =
+      s"Could not determine whether table ${tableIdentifier.unquotedString} writes through a " +
+      s"file sink: its format $format is also a table provider or a streaming sink provider. " +
+      "Several streaming flows that write through a file sink lose data, because they share the " +
+      "table's _spark_metadata log."
+    logWarning(message)
+    flows.foreach { flow =>
+      context.eventCallback(
+        ConstructPipelineEvent(
+          origin = PipelineEventOrigin(
+            flowName = Option(flow.displayName),
+            datasetName = Option(tableIdentifier.unquotedString),
+            sourceCodeLocation = Option(flow.origin)
+          ),
+          level = EventLevel.WARN,
+          message = message,
+          details = FlowProgress(FlowStatus.PLANNING)
+        )
+      )
+    }
+  }
+
+  /**
+   * Creates each missing table that more than one flow writes and that this update refreshes, so
+   * that `validateNoSharedFileSinkTables` decides the kind of table a catalog creates, which is
+   * known only once it exists. Creation is create-only: a table that another writer creates first
+   * is left as it is, and the check decides that table. Returns the tables this call created.
+   */
+  def createMissingSharedTables(
+      resolvedDataflowGraph: DataflowGraph,
+      context: PipelineUpdateContext): Set[TableIdentifier] = {
+    val (_, refreshTableIdents, fullRefreshTableIdents) =
+      constructFullRefreshSet(resolvedDataflowGraph.tables, context)
+    val selected = (refreshTableIdents ++ fullRefreshTableIdents).toSet
+    lazy val inferredSchemas = resolvedDataflowGraph.inferSchemas(
+      context.spark.sessionState.conf.caseSensitiveAnalysis)
+    resolvedDataflowGraph.resolvedFlowsTo.toSeq.flatMap { case (tableIdentifier, flows) =>
+      val isSharedStreamingTable =
+        selected.contains(tableIdentifier) && flows.size > 1 &&
+          flows.exists(_.isInstanceOf[StreamingFlow])
+      resolvedDataflowGraph.table.get(tableIdentifier).filter(_ => isSharedStreamingTable).flatMap {
+        table =>
+          val (catalog, identifier) =
+            PipelinesCatalogUtils.resolveTableCatalog(context.spark, table.identifier)
+          if (createTableIfAbsent(table, catalog, identifier, inferredSchemas)) {
+            Some(tableIdentifier)
+          } else {
+            None
+          }
+      }
+    }.toSet
+  }
+
+  /**
+   * Creates `table` at `identifier` with the schema, properties, and partitioning that
+   * materialization would give it, and returns true. Returns false, and changes nothing, when the
+   * table already exists, which includes a table that another writer created first.
+   */
+  private def createTableIfAbsent(
+      table: Table,
+      catalog: TableCatalog,
+      identifier: Identifier,
+      inferredSchemas: Map[TableIdentifier, StructType]): Boolean = {
+    val outputSchema = table.specifiedSchema.getOrElse(inferredSchemas(table.identifier).asNullable)
+    val partitioning = table.partitionCols.toSeq.flatten.map(Expressions.identity)
+    val clustering = table.clusterCols.map(cols =>
+      ClusterByTransform(cols.map(col => Expressions.column(col)))).toSeq
+    if (partitioning.nonEmpty && clustering.nonEmpty) {
+      throw new AnalysisException(
+        errorClass = "SPECIFY_CLUSTER_BY_WITH_PARTITIONED_BY_IS_NOT_ALLOWED",
+        messageParameters = Map.empty
+      )
+    }
+    // An existing table is left alone without a create attempt. A writer may be allowed to write to
+    // a table without being allowed to create tables.
+    if (loadTableIfExists(catalog, identifier).isDefined) {
+      return false
+    }
+    try {
+      createTable(
+        catalog,
+        identifier,
+        outputSchema,
+        resolveTableProperties(table, identifier),
+        partitioning ++ clustering)
+      true
+    } catch {
+      case _: TableAlreadyExistsException => false
+    }
+  }
+
+  /**
+   * The materialization of a table that `createMissingSharedTables` created in this
+   * update: it ends as materialization ends after a create, by loading the table for its location.
+   * The table was just created with the schema, properties, and partitioning that materialization
+   * would give it, so there is nothing to evolve, check, or truncate.
+   */
+  private def materializedAfterCreate(
+      table: Table,
+      context: PipelineUpdateContext): (Table, V2Table) = {
+    val (catalog, identifier) =
+      PipelinesCatalogUtils.resolveTableCatalog(context.spark, table.identifier)
+    val catalogTableEntity = catalog.loadTable(identifier)
+    val tableWithMaterializationMetadata = table.copy(
+      normalizedPath = Option(catalogTableEntity.properties().get(TableCatalog.PROP_LOCATION)))
+    (tableWithMaterializationMetadata, catalogTableEntity)
+  }
+
+  /**
+   * The format and the kind of the file sink that streaming writes to `table` go through, or None
+   * if they go through no file sink. Decided only from a table that exists, as
+   * `DataStreamWriter.toTable` decides it: a table that supports streaming writes is written
+   * directly, and a V1 table is written with its provider.
+   */
+  private def fileFormatOf(
+      table: Table,
+      context: PipelineUpdateContext): Option[(String, FileSinkKind)] = {
+    val conf = context.spark.sessionState.conf
+    val (catalog, identifier) =
+      PipelinesCatalogUtils.resolveTableCatalog(context.spark, table.identifier)
+    def sinkOf(provider: String): Option[(String, FileSinkKind)] =
+      fileSinkKind(provider, conf).map(provider -> _)
+    loadTableIfExists(catalog, identifier) match {
+      case Some(existing: SupportsWrite)
+          if existing.capabilities().contains(TableCapability.STREAMING_WRITE) =>
+        None
+      case Some(V1Table(catalogTable)) =>
+        catalogTable.provider.flatMap(sinkOf)
+      case Some(existing: V2TableWithV1Fallback) =>
+        existing.v1Table.provider.flatMap(sinkOf)
+      case _ =>
+        None
+    }
+  }
+
+  /**
+   * How the writer of a streaming flow to a table of a file-sink `format` writes it.
+   */
+  private[graph] sealed trait FileSinkKind
+
+  private[graph] object FileSinkKind {
+    /**
+     * The writer uses `FileStreamSink`, whatever the session or flow sets. The writer's V2 sink is
+     * not tried for a file source, and a `FileFormat` that is only a file format has no other sink.
+     */
+    case object Definite extends FileSinkKind
+
+    /**
+     * The format is also a table provider or a streaming sink provider, so the writer may use that
+     * provider's own sink, depending on the inputs and overrides of each flow. Not decided here.
+     */
+    case object Hybrid extends FileSinkKind
+  }
+
+  /**
+   * The file sink kind of a `format`, decided from the classes that the writer dispatches on, as
+   * `DataStreamWriter.resolveSink` and `DataSource.createSink` do. Only class-type checks are made,
+   * and no provider is instantiated. None for a format that is not a file format.
+   */
+  private[graph] def fileSinkKind(format: String, conf: SQLConf): Option[FileSinkKind] = {
+    try {
+      val dataSourceClass = DataSource.lookupDataSource(format, conf)
+      if (classOf[FileDataSourceV2].isAssignableFrom(dataSourceClass)) {
+        Some(FileSinkKind.Definite)
+      } else if (classOf[FileFormat].isAssignableFrom(dataSourceClass)) {
+        val isHybrid = classOf[TableProvider].isAssignableFrom(dataSourceClass) ||
+          classOf[StreamSinkProvider].isAssignableFrom(dataSourceClass)
+        Some(if (isHybrid) FileSinkKind.Hybrid else FileSinkKind.Definite)
+      } else {
+        None
+      }
+    } catch {
+      // An unknown format fails when a flow writes to it, which reports it more precisely.
+      case _: AnalysisException => None
     }
   }
 
