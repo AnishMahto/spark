@@ -9373,6 +9373,12 @@
     ],
     "sqlState" : "42K03"
   },
+  "STREAMING_TABLE_WITH_MULTIPLE_FLOWS_IN_FILE_FORMAT" : {
+    "message" : [
+      "Invalid destination <tableName> with multiple flows: <flows>. The table's format <format> is a file format, and streaming flows that write to a file format share one commit log for the table. A flow can then have its rows silently dropped by the committed batches of another flow. Write each streaming flow to its own table, or to a table whose format is not a file format."
+    ],
+    "sqlState" : "42000"
+  },
   "STREAMING_UNFINISHED_REPARTITION_DETECTED" : {
     "message" : [
       "The latest batch <batchId> is for an unfinished state repartitioning i.e. last committed batch is: <lastCommittedBatchId>).",
