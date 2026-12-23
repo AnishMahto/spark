@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.duration.DurationInt
@@ -26,6 +27,7 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.classic.DataFrame
 import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTableCatalog, TableCatalog}
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.pipelines.common.FlowStatus
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.test.SharedSparkSession
@@ -122,6 +124,32 @@ class MaterializedViewRefreshSuite extends ExecutionTest with SharedSparkSession
           .clusterBySpec.toSeq.flatMap(_.columnNames.map(_.fieldNames.mkString(".")))
     }
 
+  /** Runs a refresh of `name` whose query fails while it runs, after it has started writing. */
+  private def failingRefresh(
+      name: String,
+      catalogOpt: Option[String]): TestPipelineUpdateContext = {
+    // The failure is injected by a UDF that reads a flag, so it fires on the executors.
+    val failIfRequested = functions.udf((id: Long) => {
+      if (MaterializedViewRefreshSuite.failRefresh.get()) {
+        MaterializedViewRefreshSuite.failureInjected.set(true)
+        throw new IllegalStateException("injected refresh failure")
+      }
+      id
+    })
+    MaterializedViewRefreshSuite.failureInjected.set(false)
+    MaterializedViewRefreshSuite.failRefresh.set(true)
+    try {
+      withSQLConf(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
+        refresh(
+          name,
+          catalogOpt,
+          spark.range(5, 7).toDF("id").select(failIfRequested(functions.col("id")).as("id")))
+      }
+    } finally {
+      MaterializedViewRefreshSuite.failRefresh.set(false)
+    }
+  }
+
   for ((label, catalogOpt) <- locations) {
 
     test(s"re-running a materialized view replaces its rows ($label)") {
@@ -190,6 +218,7 @@ class MaterializedViewRefreshSuite extends ExecutionTest with SharedSparkSession
       assert(table.columns.toSeq == Seq("id", "extra"))
       checkAnswer(table, Seq(Row(2, "x")))
     }
+
     test(s"writing a materialized view's flow twice in one run keeps one copy of its rows " +
         s"($label)") {
       val unresolved = new TestGraphRegistrationContext(spark) {
@@ -262,9 +291,115 @@ class MaterializedViewRefreshSuite extends ExecutionTest with SharedSparkSession
       }
     }
   }
+
+  test("a failed materialized view refresh keeps the rows of the previous refresh (DSv2 catalog)") {
+    val catalogOpt = Option(catalog)
+    refresh("mv", catalogOpt, spark.range(3).toDF("id"))
+    val ctx = failingRefresh("mv", catalogOpt)
+    assert(MaterializedViewRefreshSuite.failureInjected.get(), "the injected failure did not fire")
+    assert(latestFlowStatuses(ctx.eventBuffer).values.toSeq.contains(FlowStatus.FAILED))
+    checkAnswer(spark.table(qualifiedName("mv", catalogOpt)), Seq(Row(0L), Row(1L), Row(2L)))
+  }
+
+  test("a failed materialized view refresh leaves a session-catalog view readable") {
+    refresh("mv", None, spark.range(3).toDF("id"))
+    val ctx = failingRefresh("mv", None)
+    assert(MaterializedViewRefreshSuite.failureInjected.get(), "the injected failure did not fire")
+    assert(latestFlowStatuses(ctx.eventBuffer).values.toSeq.contains(FlowStatus.FAILED))
+    // The overwrite deleted the view's files before its write failed. The view must read as empty,
+    // rather than throw on the deleted files.
+    checkAnswer(spark.table(qualifiedName("mv", None)), Seq.empty)
+  }
+
+  test("a materialized view whose column type changes between runs is rewritten " +
+      "(session catalog)") {
+    refresh("mv", None, spark.range(3).select(functions.col("id").cast("int").as("id")))
+    refresh("mv", None, spark.range(5, 7).toDF("id"))
+    val table = spark.table(qualifiedName("mv", None))
+    assert(table.schema("id").dataType.simpleString == "bigint")
+    checkAnswer(table, Seq(Row(5L), Row(6L)))
+  }
+
+  test("a failed refresh after a column type change leaves a session-catalog view readable") {
+    refresh("mv", None, spark.range(3).select(functions.col("id").cast("int").as("id")))
+    val ctx = failingRefresh("mv", None)
+    assert(MaterializedViewRefreshSuite.failureInjected.get(), "the injected failure did not fire")
+    assert(latestFlowStatuses(ctx.eventBuffer).values.toSeq.contains(FlowStatus.FAILED))
+    // The type change is applied to an empty view, so the view reads as empty rather than failing
+    // on files written with the old type.
+    checkAnswer(spark.table(qualifiedName("mv", None)), Seq.empty)
+  }
+
+  test("a materialized view whose column is dropped between runs keeps the other column " +
+      "(session catalog)") {
+    refresh("mv", None, spark.range(3).select(functions.col("id"), functions.lit("x").as("extra")))
+    refresh("mv", None, spark.range(5, 7).toDF("id"))
+    val table = spark.table(qualifiedName("mv", None))
+    assert(table.columns.toSeq == Seq("id"))
+    checkAnswer(table, Seq(Row(5L), Row(6L)))
+  }
+
+  test("a failed refresh after a column is dropped leaves a session-catalog view readable") {
+    refresh("mv", None, spark.range(3).select(functions.col("id"), functions.lit("x").as("extra")))
+    val ctx = failingRefresh("mv", None)
+    assert(MaterializedViewRefreshSuite.failureInjected.get(), "the injected failure did not fire")
+    assert(latestFlowStatuses(ctx.eventBuffer).values.toSeq.contains(FlowStatus.FAILED))
+    // The dropped column is removed from the empty view, so the view reads as empty rather than
+    // returning rows whose column no longer matches the table.
+    checkAnswer(spark.table(qualifiedName("mv", None)), Seq.empty)
+  }
+
+  test("a reader sees the previous rows until a materialized view refresh commits (DSv2 catalog)") {
+    val catalogOpt = Option(catalog)
+    refresh("mv", catalogOpt, spark.range(3).toDF("id"))
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    // Only one task waits here. The test SparkContext has two cores; holding both would leave
+    // the reader's job without a core. The other task finishes and frees one for the reader.
+    val holdIfRequested = functions.udf((id: Long) => {
+      if (id == 5L) {
+        MaterializedViewRefreshSuite.holdRefresh.foreach { case (e, r) =>
+          e.countDown()
+          r.await(2, TimeUnit.MINUTES)
+        }
+      }
+      id
+    })
+    MaterializedViewRefreshSuite.holdRefresh = Some((entered, release))
+    try {
+      val refreshing = new Thread(() => {
+        refresh(
+          "mv",
+          catalogOpt,
+          spark.range(5, 7).toDF("id").select(holdIfRequested(functions.col("id")).as("id")))
+      })
+      refreshing.start()
+      assert(entered.await(1, TimeUnit.MINUTES), "the refresh did not start writing")
+      // The write has not committed, so a reader still sees the previous rows.
+      checkAnswer(spark.table(qualifiedName("mv", catalogOpt)), Seq(Row(0L), Row(1L), Row(2L)))
+      release.countDown()
+      refreshing.join(2.minutes.toMillis)
+    } finally {
+      MaterializedViewRefreshSuite.holdRefresh = None
+      release.countDown()
+    }
+    checkAnswer(spark.table(qualifiedName("mv", catalogOpt)), Seq(Row(5L), Row(6L)))
+  }
 }
 
 object MaterializedViewRefreshSuite {
   /** Whether a source still produces partition 1, which a test can drop between two writes. */
   val keepPartitionOne: AtomicBoolean = new AtomicBoolean(true)
+
+  /** Makes a refresh's query fail while it runs on the executors. */
+  val failRefresh: AtomicBoolean = new AtomicBoolean(false)
+
+  /** Set by the failing query once it has thrown. */
+  val failureInjected: AtomicBoolean = new AtomicBoolean(false)
+
+  /**
+   * When set, a refresh's query counts down the first latch and then waits on the second, so that a
+   * test can read the view while the refresh is writing.
+   */
+  @volatile var holdRefresh: Option[(CountDownLatch, CountDownLatch)] = None
 }

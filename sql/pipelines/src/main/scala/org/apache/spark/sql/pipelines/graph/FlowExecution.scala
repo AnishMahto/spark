@@ -267,21 +267,34 @@ class BatchTableWrite(
       updateContext.flowProgressEventLogger.recordRunning(flow = flow)
       val data = graph.reanalyzeFlow(flow, sessionCaseSensitive).df
       Future {
-        // Overwrites the view's rows in one write, so a second write in the same run replaces the
-        // first one's rows instead of appending to them. insertInto matches columns by position, so
-        // the rows are first reconciled to the table's schema by name, as the append this replaces
-        // did. DataFrameWriterV2 is not used because it cannot write to V1 session-catalog tables.
+        // A refresh overwrites the view's rows in one write. DataFrameWriterV2 cannot write to V1
+        // tables, so this uses insertInto, which matches columns by position: the rows are first
+        // reconciled to the table's schema by name, as the append this replaces did.
         BatchTableWrite.overwriteLock.synchronized {
-          // Static partition overwrite replaces every partition, including under a session that
-          // sets dynamic mode.
-          SparkSessionUtils.withSqlConf(
-            spark,
-            SQLConf.PARTITION_OVERWRITE_MODE.key -> SQLConf.PartitionOverwriteMode.STATIC.toString
-          ) {
-            val tableSchema = spark.table(destination.identifier.unquotedString).schema
-            data.to(tableSchema).write
-              .mode("overwrite")
-              .insertInto(destination.identifier.unquotedString)
+          try {
+            // Static partition overwrite replaces every partition, including under a session that
+            // sets dynamic mode, which would keep the partitions the refresh does not produce.
+            SparkSessionUtils.withSqlConf(
+              spark,
+              SQLConf.PARTITION_OVERWRITE_MODE.key -> SQLConf.PartitionOverwriteMode.STATIC.toString
+            ) {
+              val tableSchema = spark.table(destination.identifier.unquotedString).schema
+              data.to(tableSchema).write
+                .mode("overwrite")
+                .insertInto(destination.identifier.unquotedString)
+            }
+          } catch {
+            case NonFatal(e) =>
+              // A file-source overwrite deletes the table's files before it writes new ones. If the
+              // write then fails, the session's cached file listing still names the deleted files,
+              // so refresh it: the table then reads as empty rather than failing. The write's error
+              // is the error to report, so attach a failed refresh to it, not replace it.
+              try {
+                spark.catalog.refreshTable(destination.identifier.unquotedString)
+              } catch {
+                case NonFatal(refreshError) => e.addSuppressed(refreshError)
+              }
+              throw e
           }
         }
       }

@@ -432,12 +432,24 @@ object DatasetManager extends Logging {
 
     // A streaming table on a non-full-refresh run is maintained incrementally: its existing data is
     // preserved and its schema is merged with (not replaced by) the schema computed in this run.
-    // Every other case (materialized views, and any full refresh) is recomputed from scratch:
-    // existing data is wiped and the schema is taken directly from this run's computed schema.
+    // Every other case (materialized views, and any full refresh) takes its schema directly from
+    // this run's computed schema.
     val isTableIncrementallyUpdated = table.isStreamingTable && !isFullRefresh
 
-    // Wipe the data if we need to
-    if (existingTableOpt.isDefined && !isTableIncrementallyUpdated) {
+    // A materialized view keeps its rows until its refresh overwrites them, so a failed refresh
+    // leaves its previous rows in place. A schema change is the exception: evolveTable applies its
+    // ALTERs before the overwrite, and on a file-source table rows written in the old schema do not
+    // read back correctly against the altered table (an added column reads as null). Such a view is
+    // wiped first, so it reads as empty if its refresh fails. A full refresh of a streaming table
+    // always wipes its rows.
+    val wipeBeforeEvolve = existingTableOpt.exists { existingTable =>
+      if (table.isStreamingTable) {
+        isFullRefresh
+      } else {
+        diffSchemas(v2ColumnsToStructType(existingTable.columns()), outputSchema).nonEmpty
+      }
+    }
+    if (wipeBeforeEvolve) {
       context.spark.sql(s"TRUNCATE TABLE ${table.identifier.quotedString}")
     }
 
