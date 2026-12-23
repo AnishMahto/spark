@@ -17,10 +17,12 @@
 
 package org.apache.spark.sql.pipelines.graph
 
-import java.util.concurrent.ThreadPoolExecutor
+import java.util.UUID
+import java.util.concurrent.{ThreadPoolExecutor, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.duration.Duration
 import scala.util.control.NonFatal
 
 import org.apache.spark.internal.{Logging, LogKeys}
@@ -167,7 +169,7 @@ trait FlowExecution {
   def destination: Output
 
   /** Whether this `FlowExecution` has been stopped. Set by `FlowExecution.stop()`. */
-  private val stopped: AtomicBoolean = new AtomicBoolean(false)
+  protected val stopped: AtomicBoolean = new AtomicBoolean(false)
 }
 
 object FlowExecution {
@@ -200,6 +202,23 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
 
   private var _streamingQuery: Option[StreamingQuery] = None
 
+  /** Guards `_streamingQuery`, so that a stop and the start of a stream see each other. */
+  private val queryLock = new Object
+
+  /**
+   * Stops the stream if it has started. The stop waits for the query, within the termination
+   * timeout.
+   */
+  override def stop(): Unit = {
+    super.stop()
+    queryLock.synchronized { _streamingQuery }.foreach(stopQuery)
+  }
+
+  private def stopQuery(query: StreamingQuery): Unit = {
+    val timeoutMs = spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
+    ThreadUtils.awaitResult(Future(query.stop()), Duration(timeoutMs, TimeUnit.MILLISECONDS))
+  }
+
   /** Visible for testing */
   def getStreamingQuery: StreamingQuery =
     _streamingQuery.getOrElse(
@@ -216,7 +235,12 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
       log"checkpoint location ${MDC(LogKeys.CHECKPOINT_PATH, checkpointPath)}"
     )
     val streamingQuery = SparkSessionUtils.withSqlConf(spark, sqlConf.toList: _*)(startStream())
-    _streamingQuery = Option(streamingQuery)
+    val stoppedWhileStarting = queryLock.synchronized {
+      _streamingQuery = Option(streamingQuery)
+      stopped.get()
+    }
+    // A stop that arrived while the stream was starting did not see the query, so this stops it.
+    if (stoppedWhileStarting) stopQuery(streamingQuery)
     Future(streamingQuery.awaitTermination())
   }
 }
@@ -261,27 +285,67 @@ class BatchTableWrite(
   override final def isStreaming: Boolean = false
   override def getOrigin: QueryOrigin = flow.origin
 
+  /** Tags the jobs of this flow, so that a stop can cancel them. */
+  private val jobTag: String = s"sdp-flow-${UUID.randomUUID()}"
+
+  /** Guards `writing`, so a stop sees every write that has begun. */
+  private val writeLock = new Object
+
+  /** Whether the write has begun and not ended. Guarded by `writeLock`. */
+  private var writing = false
+
+  override def stop(): Unit = {
+    writeLock.synchronized { super.stop() }
+    val timeoutMs = spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    // A write that began before the stop can submit jobs after an earlier cancel, so this cancels
+    // until the write ends.
+    while (writeLock.synchronized(writing)) {
+      if (System.nanoTime() > deadline) {
+        throw new TimeoutException(s"Failed to stop the write of flow $identifier.")
+      }
+      spark.sparkContext.cancelJobsWithTag(jobTag)
+      Thread.sleep(10)
+    }
+  }
+
   def executeInternal(): Future[Unit] = {
     SparkSessionUtils.withSqlConf(spark, sqlConf.toList: _*) {
       updateContext.flowProgressEventLogger.recordRunning(flow = flow)
       val data = graph.reanalyzeFlow(flow, sessionCaseSensitive).df
       Future {
-        val dataFrameWriter = data.write
-        destination.format.foreach(dataFrameWriter.format)
-
-        // In "append" mode with saveAsTable, partition/cluster columns must be specified in query
-        // because the format and options of the existing table is used, and the table could
-        // have been created with partition columns.
-        destination.clusterCols.foreach { clusterCols =>
-          dataFrameWriter.clusterBy(clusterCols.head, clusterCols.tail: _*)
+        val started = writeLock.synchronized {
+          val begin = !stopped.get()
+          if (begin) {
+            writing = true
+            // Job tags are per thread, so the tag is removed before this thread runs another flow.
+            spark.sparkContext.addJobTag(jobTag)
+          }
+          begin
         }
-        destination.partitionCols.foreach { partitionCols =>
-          dataFrameWriter.partitionBy(partitionCols: _*)
-        }
+        if (started) try {
+          val dataFrameWriter = data.write
+          destination.format.foreach(dataFrameWriter.format)
 
-        dataFrameWriter
-          .mode("append")
-          .saveAsTable(destination.identifier.unquotedString)
+          // In "append" mode with saveAsTable, partition/cluster columns must be specified in query
+          // because the format and options of the existing table is used, and the table could
+          // have been created with partition columns.
+          destination.clusterCols.foreach { clusterCols =>
+            dataFrameWriter.clusterBy(clusterCols.head, clusterCols.tail: _*)
+          }
+          destination.partitionCols.foreach { partitionCols =>
+            dataFrameWriter.partitionBy(partitionCols: _*)
+          }
+
+          dataFrameWriter
+            .mode("append")
+            .saveAsTable(destination.identifier.unquotedString)
+        } finally {
+          writeLock.synchronized {
+            spark.sparkContext.removeJobTag(jobTag)
+            writing = false
+          }
+        }
       }
     }
   }
