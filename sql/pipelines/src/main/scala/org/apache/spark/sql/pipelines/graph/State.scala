@@ -25,6 +25,49 @@ import org.apache.spark.sql.AnalysisException
 object State extends Logging {
 
   /**
+   * The tables that a full refresh rewrites: the selected tables that are resettable, or every
+   * resettable table for a full graph update.
+   * @param graph The graph to reset.
+   * @param env The current update context.
+   */
+  private def tablesToReset(graph: DataflowGraph, env: PipelineUpdateContext): Seq[Table] = {
+    // If tableFilter is an instance of SomeTables, this is a refresh selection and all tables
+    // to reset should be resettable; Otherwise, this is a full graph update, and we reset all
+    // tables that are resettable.
+    val specifiedTables = env.fullRefreshTables.filter(graph.tables)
+    env.fullRefreshTables match {
+      case SomeTables(_) =>
+        specifiedTables.foreach { t =>
+          if (!PipelinesTableProperties.resetAllowed.fromMap(t.properties)) {
+            throw new AnalysisException(
+              "TABLE_NOT_RESETTABLE",
+              Map("tableName" -> t.displayName)
+            )
+          }
+        }
+        specifiedTables
+      case AllTables =>
+        specifiedTables.filter(t => PipelinesTableProperties.resetAllowed.fromMap(t.properties))
+      case NoTables => Seq.empty
+    }
+  }
+
+  /**
+   * The sinks that a full refresh resets, given the current update context.
+   * @param graph The graph to reset.
+   * @param env The current update context.
+   */
+  private def sinksToReset(graph: DataflowGraph, env: PipelineUpdateContext): Seq[Sink] = {
+    env.fullRefreshTables match {
+      case SomeTables(tablesAndSinks) =>
+        graph.sinks.filter(sink => tablesAndSinks.contains(sink.identifier))
+      case AllTables =>
+        graph.sinks
+      case NoTables => Seq.empty
+    }
+  }
+
+  /**
    * Find the flows to reset given the current update context.
    * @param graph The graph to reset.
    * @param env The current update context.
@@ -32,40 +75,8 @@ object State extends Logging {
   private def findFlowsToReset(
       graph: DataflowGraph,
       env: PipelineUpdateContext): Seq[ResolvedFlow] = {
-    // If tableFilter is an instance of SomeTables, this is a refresh selection and all tables
-    // to reset should be resettable; Otherwise, this is a full graph update, and we reset all
-    // tables that are resettable.
-    val specifiedTablesToReset = {
-      val specifiedTables = env.fullRefreshTables.filter(graph.tables)
-      env.fullRefreshTables match {
-        case SomeTables(_) =>
-          specifiedTables.foreach { t =>
-            if (!PipelinesTableProperties.resetAllowed.fromMap(t.properties)) {
-              throw new AnalysisException(
-                "TABLE_NOT_RESETTABLE",
-                Map("tableName" -> t.displayName)
-              )
-            }
-          }
-          specifiedTables
-        case AllTables =>
-          specifiedTables.filter(t => PipelinesTableProperties.resetAllowed.fromMap(t.properties))
-        case NoTables => Seq.empty
-      }
-    }
-
-    val specifiedSinksToReset = {
-      env.fullRefreshTables match {
-        case SomeTables(tablesAndSinks) =>
-          graph.sinks.filter(sink => tablesAndSinks.contains(sink.identifier))
-        case AllTables =>
-          graph.sinks
-        case NoTables => Seq.empty
-      }
-    }
-
-    specifiedTablesToReset.flatMap(t => graph.resolvedFlowsTo(t.identifier)) ++
-    specifiedSinksToReset.flatMap(s => graph.resolvedFlowsTo(s.identifier))
+    tablesToReset(graph, env).flatMap(t => graph.resolvedFlowsTo(t.identifier)) ++
+    sinksToReset(graph, env).flatMap(s => graph.resolvedFlowsTo(s.identifier))
   }
 
   /**
