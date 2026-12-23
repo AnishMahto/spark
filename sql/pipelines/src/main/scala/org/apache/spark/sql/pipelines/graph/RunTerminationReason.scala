@@ -134,3 +134,15 @@ case class UnexpectedRunFailure() extends RunFailure {
     s"Run $terminalState unexpectedly."
   override def cause: Option[Throwable] = None
 }
+
+/**
+ * Reported when a stop interrupts a run before all of its flows complete. The interruption is a
+ * failure rather than a success, so a run that did not finish never reads as complete.
+ */
+case class InterruptedRunFailure() extends RunFailure {
+  override def isFatal: Boolean = false
+
+  override def message: String =
+    s"Run $terminalState because it was interrupted before all of its flows completed."
+  override def cause: Option[Throwable] = None
+}

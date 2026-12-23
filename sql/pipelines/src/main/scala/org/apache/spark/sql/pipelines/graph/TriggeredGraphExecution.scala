@@ -80,6 +80,31 @@ class TriggeredGraphExecution(
   /** The control thread responsible for topologically executing flows. */
   private var topologicalExecutionThread: Option[Thread] = None
 
+  /**
+   * Set once the control thread starts reporting the run's terminal event. Only the control
+   * thread writes it, under `terminalReportLock`.
+   */
+  private var terminalReportStarted = false
+
+  /**
+   * Orders a stop's interrupt against the start of the terminal report. A stop interrupts the
+   * control thread only before the report starts, so the report is never interrupted.
+   */
+  private val terminalReportLock = new Object
+
+  /**
+   * Publishes the run's terminal event. The report starts under the lock, so a stop either
+   * interrupts the control thread before the report starts, or waits for the report.
+   */
+  private def reportTerminalOutcome(reason: RunTerminationReason): Unit = {
+    terminalReportLock.synchronized {
+      terminalReportStarted = true
+      // An interrupt that a stop delivered before the report started must not reach the report.
+      Thread.interrupted()
+    }
+    onCompletion(reason)
+  }
+
   private def buildTopologicalExecutionThread(): Thread = {
     new Thread("Topological Execution") {
       override def run(): Unit = {
@@ -111,7 +136,13 @@ class TriggeredGraphExecution(
     val thread = buildTopologicalExecutionThread()
     UncaughtExceptionHandler.addHandler(
       thread, {
-        case _: InterruptedException =>
+        // A stop can interrupt a flow during its startup, and the interrupt is rethrown out of the
+        // loop. The run must still report an outcome, so that it does not appear to complete.
+        // Once the terminal report has started, a stop no longer interrupts it, so an
+        // InterruptedException here is not from a stop and the run is not reported again.
+        // Other exceptions keep the base behavior.
+        case _: InterruptedException if terminalReportStarted =>
+        case _: InterruptedException => reportTerminalOutcome(InterruptedRunFailure())
         case _ =>
           try {
             stopInternal(stopTopologicalExecutionThread = false)
@@ -119,7 +150,7 @@ class TriggeredGraphExecution(
             case ex: Throwable =>
               logError(s"Exception thrown while stopping the update...", ex)
           } finally {
-            onCompletion(UnexpectedRunFailure())
+            reportTerminalOutcome(UnexpectedRunFailure())
           }
       }
     )
@@ -165,7 +196,11 @@ class TriggeredGraphExecution(
     // unable to run because we are at max concurrent execution will get priority on the next round.
     val runnableFlows: mutable.LinkedHashSet[TableIdentifier] = new mutable.LinkedHashSet()
 
-    while (!Thread.interrupted() && !allFlowsDone) {
+    // A stop interrupts this thread. The interrupt is consumed either by the poll, which sets
+    // `interrupted`, or by the check in this loop condition. Both leave the loop, and the outcome
+    // is decided once, after it.
+    var interrupted = false
+    while (!interrupted && !Thread.interrupted() && !allFlowsDone) {
       // Since queries are managed by FlowExecutions, so update state based on [[FlowExecution]]s.
       flowsWithState(StreamState.RUNNING).foreach { flowIdentifier =>
         flowExecutions(flowIdentifier) match {
@@ -254,11 +289,15 @@ class TriggeredGraphExecution(
         // and holding one CPU core.
         Thread.sleep(env.spark.sessionState.conf.streamStatePollingInterval * 1000)
       } catch {
-        case _: InterruptedException => return
+        case _: InterruptedException => interrupted = true
       }
     }
+    // Completion wins when every flow is done as the loop ends. Otherwise the loop ended on an
+    // interrupt, which a stop uses, and the run reports that it did not finish.
     if (allFlowsDone) {
-      onCompletion(getRunTerminationReason)
+      reportTerminalOutcome(getRunTerminationReason)
+    } else {
+      reportTerminalOutcome(InterruptedRunFailure())
     }
   }
 
@@ -380,7 +419,10 @@ class TriggeredGraphExecution(
     super.stop()
     if (stopTopologicalExecutionThread) {
       topologicalExecutionThread.filter(_.isAlive).foreach { t =>
-        t.interrupt()
+        // Once the report has started, a stop waits for it rather than interrupting it.
+        terminalReportLock.synchronized {
+          if (!terminalReportStarted) t.interrupt()
+        }
         stopThread(t)
       }
     }
