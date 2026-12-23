@@ -17,7 +17,19 @@
 
 package org.apache.spark.sql.pipelines.graph
 
-import java.util.concurrent.{ConcurrentHashMap, Semaphore}
+import java.util.concurrent.{
+  ArrayBlockingQueue,
+  ConcurrentHashMap,
+  CountDownLatch,
+  FutureTask,
+  LinkedBlockingQueue,
+  RejectedExecutionException,
+  Semaphore,
+  ThreadPoolExecutor,
+  TimeoutException,
+  TimeUnit
+}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicLong}
 
 import scala.collection.mutable
 import scala.concurrent.duration._
@@ -80,6 +92,48 @@ class TriggeredGraphExecution(
   /** The control thread responsible for topologically executing flows. */
   private var topologicalExecutionThread: Option[Thread] = None
 
+  /** Set once a stop has been requested. The control thread checks it between steps. */
+  private val stopRequested = new AtomicBoolean(false)
+
+  /** Flows that failed to stop, recorded before the run's terminal event is emitted. */
+  @volatile private var flowsFailedToStop: Seq[TableIdentifier] = Nil
+
+  /**
+   * Set by the first terminal event. A run emits at most one, so the control thread and the
+   * uncaught-exception handler cannot both report it.
+   */
+  private val terminalEventEmitted = new AtomicBoolean(false)
+
+  /**
+   * Counted down by a stop request, so that the control thread's wait between polls ends early.
+   * Waking the control thread this way, rather than interrupting it, means it is never
+   * interrupted while it is planning or starting a flow.
+   */
+  private val stopSignal = new CountDownLatch(1)
+
+  /**
+   * When the wind-down must end, in System.nanoTime. It is fixed by the first stop request, so that
+   * the caller's wait, which starts after the request, never ends before the wind-down's deadline.
+   * Long.MaxValue means that no deadline has been set.
+   */
+  private val windDownDeadlineNanos = new AtomicLong(Long.MaxValue)
+
+  /**
+   * Guards the transition of a flow into RUNNING, and the start of a stop. A flow is recorded as
+   * running only while no stop has been requested, so a stop always sees every flow that started
+   * before it, and every flow that starts after it is stopped by the control thread.
+   */
+  private val runningLock = new Object
+
+  /** Released once the stop request has stopped the flows that it took. */
+  private val windDownDone = new CountDownLatch(1)
+
+  /** Flows that failed to stop when they were started during a stop. Used by the control thread. */
+  private var failedToStopOnStart: Seq[TableIdentifier] = Nil
+
+  /** The record of the terminal event, which is the run's reason once it has been emitted. */
+  @volatile private var terminalReason: Option[RunTerminationReason] = None
+
   private def buildTopologicalExecutionThread(): Thread = {
     new Thread("Topological Execution") {
       override def run(): Unit = {
@@ -114,12 +168,13 @@ class TriggeredGraphExecution(
         case _: InterruptedException =>
         case _ =>
           try {
-            stopInternal(stopTopologicalExecutionThread = false)
+            beginStop().foreach(windDownRunningFlows)
           } catch {
             case ex: Throwable =>
               logError(s"Exception thrown while stopping the update...", ex)
           } finally {
-            onCompletion(UnexpectedRunFailure())
+            windDownDone.await()
+            emitTerminalEvent(UnexpectedRunFailure())
           }
       }
     )
@@ -165,7 +220,7 @@ class TriggeredGraphExecution(
     // unable to run because we are at max concurrent execution will get priority on the next round.
     val runnableFlows: mutable.LinkedHashSet[TableIdentifier] = new mutable.LinkedHashSet()
 
-    while (!Thread.interrupted() && !allFlowsDone) {
+    while (!stopRequested.get() && !allFlowsDone) {
       // Since queries are managed by FlowExecutions, so update state based on [[FlowExecution]]s.
       flowsWithState(StreamState.RUNNING).foreach { flowIdentifier =>
         flowExecutions(flowIdentifier) match {
@@ -226,8 +281,22 @@ class TriggeredGraphExecution(
         try {
           val flowStarted = planAndStartFlow(flow)
           if (flowStarted.nonEmpty) {
-            pipelineState.put(flowIdentifier, StreamState.RUNNING)
-            logInfo(log"Flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)} started.")
+            val stopRequestedWhileStarting = runningLock.synchronized {
+              if (stopRequested.get()) {
+                true
+              } else {
+                pipelineState.put(flowIdentifier, StreamState.RUNNING)
+                false
+              }
+            }
+            if (stopRequestedWhileStarting) {
+              // The stop request took the running flows before this one was recorded as running,
+              // so this flow is stopped here.
+              pipelineState.put(flowIdentifier, StreamState.CANCELED)
+              failedToStopOnStart ++= stopLateFlow(flowStarted.toSeq)
+            } else {
+              logInfo(log"Flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)} started.")
+            }
           } else {
             if (flow.once) {
               // ONCE flows are marked as IDLE in the event buffer for consistency with continuous
@@ -246,19 +315,31 @@ class TriggeredGraphExecution(
         }
       }
 
-      // start each flow serially
-      flowsToStart.foreach(startFlow)
-
-      try {
-        // Put thread to sleep for the configured polling interval to avoid busy-waiting
-        // and holding one CPU core.
-        Thread.sleep(env.spark.sessionState.conf.streamStatePollingInterval * 1000)
-      } catch {
-        case _: InterruptedException => return
+      // start each flow serially. Once a stop has been requested the remaining flows stay queued,
+      // and the run winds down without starting them.
+      flowsToStart.foreach { flow =>
+        if (!stopRequested.get()) startFlow(flow)
       }
+
+      // Wait for the polling interval to avoid busy-waiting, but wake up as soon as a stop is
+      // requested.
+      stopSignal.await(
+        env.spark.sessionState.conf.streamStatePollingInterval * 1000,
+        TimeUnit.MILLISECONDS)
     }
-    if (allFlowsDone) {
-      onCompletion(getRunTerminationReason)
+    if (stopRequested.get()) {
+      // The stop request stops the running flows, and the terminal event waits for that, so a
+      // stopped run never reports that it has ended while its queries are still running. Canceled
+      // flows are not done in the sense of getRunTerminationReason, so the stop is checked first.
+      windDownDone.await()
+      flowsWithState(StreamState.QUEUED).foreach(recordSkippedIfSelected)
+      val failedToStop = (flowsFailedToStop ++ failedToStopOnStart).distinct
+      emitTerminalEvent(
+        if (failedToStop.nonEmpty) FailureStoppingFlow(failedToStop)
+        else RunCanceled()
+      )
+    } else {
+      emitTerminalEvent(getRunTerminationReason)
     }
   }
 
@@ -376,42 +457,218 @@ class TriggeredGraphExecution(
       .getOrElse(-1)
   }
 
-  private def stopInternal(stopTopologicalExecutionThread: Boolean): Unit = {
-    super.stop()
-    if (stopTopologicalExecutionThread) {
-      topologicalExecutionThread.filter(_.isAlive).foreach { t =>
-        t.interrupt()
-        stopThread(t)
-      }
+  /** Emits the terminal event of the run, unless one has already been emitted. */
+  private def emitTerminalEvent(reason: RunTerminationReason): Unit = {
+    if (terminalEventEmitted.compareAndSet(false, true)) {
+      terminalReason = Some(reason)
+      onCompletion(reason)
     }
-    flowsWithState(StreamState.QUEUED).foreach(recordSkippedIfSelected)
+  }
 
-    val flowsFailedToStop = ThreadUtils
-      .parmap(flowsWithState(StreamState.RUNNING).toSeq, "stop-flow", maxThreads = 10) { flowName =>
-        pipelineState.put(flowName, StreamState.CANCELED)
-        flowExecutions.get(flowName).map { f =>
-          (
-            f.identifier,
-            Try(stopFlow(f))
-          )
+  /**
+   * Stops a flow that finished starting during a stop. Before the wind-down deadline, its stop is
+   * waited for like the others. After it, the stop is only submitted to the pool, and the flow is
+   * reported as not stopped, so that the caller and the terminal event agree and the run does not
+   * wait beyond its budget. The submitted stop still runs, so the query is stopped if it can be.
+   */
+  private def stopLateFlow(flows: Seq[FlowExecution]): Seq[TableIdentifier] = {
+    if (System.nanoTime() < windDownDeadline) {
+      stopFlowsWithin(flows, windDownDeadline)
+    } else {
+      flows.foreach(retryStopInBackground)
+      flows.map(_.identifier)
+    }
+  }
+
+  /**
+   * Keeps a stop that the pool has not accepted, to be submitted in the background. The caller does
+   * not wait for it. The shared retry queue is bounded, and a stop is retried until it is accepted
+   * or the termination timeout has passed.
+   */
+  private def retryStopInBackground(f: FlowExecution): Unit = {
+    val giveUpNanos =
+      System.nanoTime() + env.spark.sessionState.conf.timeoutMsForTerminationJoinAndLock * 1000000L
+    ensureStopRetrierStarted()
+    val pending = PendingStop(stopExecutor, () => Try(stopFlow(f)), giveUpNanos)
+    if (!pendingStops.offer(pending)) {
+      logError(
+        s"Could not queue a retry of the stop of ${f.displayName}; its query may be running."
+      )
+    }
+  }
+
+  /** Sets the wind-down deadline, unless a stop request or an earlier wind-down has set it. */
+  private def setWindDownDeadlineIfUnset(): Unit = {
+    windDownDeadlineNanos.compareAndSet(
+      Long.MaxValue,
+      System.nanoTime() + env.spark.sessionState.conf.timeoutMsForTerminationJoinAndLock * 1000000L
+    )
+  }
+
+  /** The wind-down deadline, in System.nanoTime. */
+  private def windDownDeadline: Long = {
+    setWindDownDeadlineIfUnset()
+    windDownDeadlineNanos.get()
+  }
+
+  /**
+   * Requests a stop. Only the first request takes the running flows, which it stops. It marks them
+   * CANCELED under runningLock, so a flow that starts after this point is not recorded as running.
+   * Other requests get None.
+   */
+  private def beginStop(): Option[Seq[FlowExecution]] = runningLock.synchronized {
+    if (stopRequested.getAndSet(true)) {
+      None
+    } else {
+      val runningFlowIds = flowsWithState(StreamState.RUNNING).toSeq
+      runningFlowIds.foreach(flowName => pipelineState.put(flowName, StreamState.CANCELED))
+      Some(runningFlowIds.flatMap(flowExecutions.get))
+    }
+  }
+
+  /** Stops the flows that a stop request took, then lets the control thread report the run. */
+  private def windDownRunningFlows(running: Seq[FlowExecution]): Unit = {
+    try {
+      flowsFailedToStop = stopFlowsWithin(running, windDownDeadline)
+    } finally {
+      windDownDone.countDown()
+    }
+  }
+
+  /**
+   * Stops the flows, and waits for them to finish, until the deadline. Returns the flows that
+   * failed to stop, or that had not been seen to stop when the deadline passed. The stops run on
+   * a bounded pool, so that a stop which never returns can hold only a bounded number of threads.
+   * A stop that is still running at the deadline is cancelled, and reported. If the caller is
+   * interrupted, the flows not yet seen to stop are reported as failures, rather than ending the
+   * wait early, and the interrupt is restored for the caller.
+   */
+  private def stopFlowsWithin(flows: Seq[FlowExecution], deadline: Long): Seq[TableIdentifier] = {
+    var interrupted = false
+    val stoppedFlows = mutable.ArrayBuffer[FlowExecution]()
+    val failures = mutable.ArrayBuffer[TableIdentifier]()
+    val admitted = mutable.ArrayBuffer[(FlowExecution, FutureTask[Unit], AtomicInteger)]()
+
+    // A stop is admitted to the pool as soon as a worker or a queue slot is free, and until the
+    // deadline. A stop that is never admitted has not started, so it is a failure.
+    flows.foreach { f =>
+      // The stop body runs only if it is the first to move the state from 0 to 1. Cancelling before
+      // that moves it to 2, so a cancelled stop that never ran is known, and is retried.
+      val entered = new AtomicInteger(0)
+      val task = new FutureTask[Unit](() => {
+        if (entered.compareAndSet(0, 1)) stopFlow(f)
+      })
+      var accepted = false
+      while (!accepted && !interrupted && System.nanoTime() < deadline) {
+        try {
+          stopExecutor.execute(task)
+          accepted = true
+        } catch {
+          case _: RejectedExecutionException =>
+            try {
+              Thread.sleep(10)
+            } catch {
+              case _: InterruptedException => interrupted = true
+            }
         }
       }
-      .filter(_.nonEmpty)
-      .filter(_.get._2.isFailure)
-      .map(_.get._1)
-
-    if (flowsFailedToStop.nonEmpty) {
-      throw RunTerminationException(FailureStoppingFlow(flowsFailedToStop))
+      if (accepted) {
+        admitted += ((f, task, entered))
+      } else {
+        // The stop was not admitted by the deadline. It is still retried in the background, so
+        // that its query is not left running, and it is reported as not stopped.
+        retryStopInBackground(f)
+        failures += f.identifier
+      }
     }
+
+    admitted.foreach { case (f, task, entered) =>
+      val succeeded =
+        try {
+          task.get(math.max(deadline - System.nanoTime(), 0L), TimeUnit.NANOSECONDS)
+          true
+        } catch {
+          case _: InterruptedException =>
+            interrupted = true
+            false
+          case _: Exception => false
+        }
+      if (!task.isDone) {
+        // A stop cancelled before its body ran never ran, so it is retried in the background rather
+        // than lost. A stop whose body already runs is interrupted, and is reported as failed.
+        val cancelledBeforeBody = entered.compareAndSet(0, 2)
+        task.cancel(true)
+        stopExecutor.remove(task)
+        if (cancelledBeforeBody) retryStopInBackground(f)
+      }
+      if (succeeded) stoppedFlows += f else failures += f.identifier
+    }
+
+    var pending = stoppedFlows.filterNot(_.isCompleted).toSeq
+    try {
+      while (pending.nonEmpty && System.nanoTime() < deadline) {
+        Thread.sleep(100)
+        pending = pending.filterNot(_.isCompleted)
+      }
+    } catch {
+      case _: InterruptedException => interrupted = true
+    }
+    if (interrupted) {
+      Thread.currentThread().interrupt()
+    }
+    (failures ++ pending.map(_.identifier)).distinct.toSeq
   }
 
   override def awaitCompletion(): Unit = {
     topologicalExecutionThread.foreach(_.join)
   }
 
-  override def stop(): Unit = { stopInternal(stopTopologicalExecutionThread = true) }
+  /**
+   * Requests a stop and waits for the control thread to wind the run down. The control thread stops
+   * the running flows itself, so a flow that is being started when the stop is requested is still
+   * stopped, and no flow is left running. If a flow failed to stop, this throws, so that the caller
+   * knows a query may still be running.
+   */
+  override def stop(): Unit = {
+    // Remove the listener first, so that the streams stopped by the wind-down don't record
+    // completions.
+    super.stop()
+    setWindDownDeadlineIfUnset()
+    beginStop().foreach(windDownRunningFlows)
+    stopSignal.countDown()
+    // The wind-down ends by the deadline, so the caller allows it a grace period beyond the
+    // termination timeout before treating the control thread as hung. That way a hung stop is
+    // reported as a failed flow, not as a timeout of this wait.
+    topologicalExecutionThread.foreach { t =>
+      if (t.threadId != Thread.currentThread().threadId) {
+        // The budget is the time left on the wind-down deadline, plus the grace period, so that the
+        // caller's wait does not add a second termination timeout to the wind-down.
+        val remainingMs = math.max((windDownDeadline - System.nanoTime()) / 1000000L, 0L)
+        t.join(remainingMs + StopWaitGraceMs)
+        if (t.isAlive) {
+          throw new TimeoutException("Failed to stop the update due to a hanging control thread.")
+        }
+      }
+    }
+    // Flows that started after the stop snapshot are stopped by the control thread, so their
+    // failures are reported with the others, for the caller and for the terminal event alike.
+    val failedToStop = (flowsFailedToStop ++ failedToStopOnStart).distinct
+    if (failedToStop.nonEmpty) {
+      throw RunTerminationException(FailureStoppingFlow(failedToStop))
+    }
+  }
+
+  /** Whether a stop has been requested for this run. */
+  private[pipelines] def isStopRequested: Boolean = stopRequested.get()
+
+  /** The pool that runs flow stops. A subclass may replace it, to exercise a saturated pool. */
+  protected def stopExecutor: ThreadPoolExecutor = flowStopPool
 
   override def getRunTerminationReason: RunTerminationReason = {
+    terminalReason.getOrElse(deriveRunTerminationReason())
+  }
+
+  private def deriveRunTerminationReason(): RunTerminationReason = {
     val success =
       pipelineState.valuesIterator.forall(TERMINAL_NON_FAILURE_STREAM_STATES.contains)
     if (success) {
@@ -437,6 +694,68 @@ case class TriggeredFailureInfo(
 }
 
 object TriggeredGraphExecution {
+
+  /** How long a stop waits beyond the termination timeout for the control thread to report. */
+  private val StopWaitGraceMs = 10000L
+
+  /**
+   * Threads that stop flows, shared by all runs. Both the threads and the queue are bounded: a stop
+   * that never returns holds one thread, and a stop that cannot be queued is reported as a failure.
+   */
+  private val flowStopPool = new ThreadPoolExecutor(
+    8,
+    8,
+    0L,
+    TimeUnit.MILLISECONDS,
+    new ArrayBlockingQueue[Runnable](64),
+    ThreadUtils.namedThreadFactory("stop-flow")
+  )
+
+  /** A stop that the stop pool has not accepted yet, retried until it is accepted or gives up. */
+  private case class PendingStop(executor: ThreadPoolExecutor, stop: Runnable, giveUpNanos: Long)
+
+  /** The stops waiting for pool capacity. Bounded, so that a saturated pool cannot grow it. */
+  private val pendingStops = new LinkedBlockingQueue[PendingStop](256)
+
+  private val stopRetrierStarted = new AtomicBoolean(false)
+
+  /** Starts the one daemon thread that retries the pending stops. */
+  private def ensureStopRetrierStarted(): Unit = {
+    if (stopRetrierStarted.compareAndSet(false, true)) {
+      val retrier = new Thread(() => retryPendingStops(), "stop-retry")
+      retrier.setDaemon(true)
+      retrier.start()
+    }
+  }
+
+  /**
+   * Submits the pending stops to their pools as capacity allows, and drops those past their give-up
+   * time. A dropped stop was already reported as not stopped by the run that owned it.
+   */
+  private def retryPendingStops(): Unit = {
+    val backlog = mutable.ArrayBuffer[PendingStop]()
+    while (true) {
+      if (backlog.size < 256) {
+        val next = pendingStops.poll(50, TimeUnit.MILLISECONDS)
+        if (next != null) backlog += next
+      } else {
+        Thread.sleep(50)
+      }
+      val now = System.nanoTime()
+      val waiting = mutable.ArrayBuffer[PendingStop]()
+      backlog.foreach { p =>
+        if (now < p.giveUpNanos) {
+          try {
+            p.executor.execute(p.stop)
+          } catch {
+            case _: RejectedExecutionException => waiting += p
+          }
+        }
+      }
+      backlog.clear()
+      backlog ++= waiting
+    }
+  }
 
   /**
    * Picks the run-termination reason from the flows whose execution was stopped because they

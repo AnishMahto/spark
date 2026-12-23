@@ -55,6 +55,16 @@ case class RunCompletion() extends RunTerminationReason {
   override def cause: Option[Throwable] = None
 }
 
+/**
+ * Indicates that a run was stopped on request before all of its flows completed. The run has
+ * wound down, with its flows stopped, before this is reported. Cancellation is not a failure.
+ */
+case class RunCanceled() extends RunTerminationReason {
+  override def terminalState: RunState = RunState.CANCELED
+  override def message: String = s"Run is $terminalState."
+  override def cause: Option[Throwable] = None
+}
+
 // ===============================================================
 // ======================= Run failures ==========================
 // ===============================================================

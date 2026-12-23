@@ -43,7 +43,12 @@ class PipelineExecution(context: PipelineUpdateContext) {
    * Starts the pipeline execution by initializing the graph and starting the graph execution
    * thread. This function does not block on the completion of the graph execution thread.
    */
-  def startPipeline(): Unit = synchronized {
+  def startPipeline(): Unit = runLock.synchronized {
+    startGraph()
+  }
+
+  /** Initializes and starts the graph under the monitor, which stopPipeline also takes. */
+  private def startGraph(): Unit = synchronized {
     // Initialize the graph.
     val resolvedGraph = resolveGraph()
     // Reject FILE columns that a table cannot store before State.reset rolls any checkpoint, so a
@@ -64,8 +69,14 @@ class PipelineExecution(context: PipelineUpdateContext) {
     graphExecution.foreach(_.start())
   }
 
+  /**
+   * Serializes runs. It is separate from the monitor, because waiting for a run must not hold the
+   * monitor: [[stopPipeline]] and [[executionStarted]] take it and must run during a run.
+   */
+  private val runLock = new Object
+
   /** Starts pipeline execution and waits for it to complete before returning. */
-  def runPipeline(): Unit = synchronized {
+  def runPipeline(): Unit = runLock.synchronized {
     try {
       startPipeline()
       context.pipelineExecution.awaitCompletion()
@@ -88,7 +99,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
   }
 
   /** Validates that the pipeline graph can be successfully resolved and validates it. */
-  def dryRunPipeline(): Unit = synchronized {
+  def dryRunPipeline(): Unit = runLock.synchronized {
     resolveGraph()
     context.eventCallback(
       constructTerminationEvent(RunCompletion())

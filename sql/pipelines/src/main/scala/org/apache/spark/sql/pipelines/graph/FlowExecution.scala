@@ -123,6 +123,9 @@ trait FlowExecution {
     stopped.set(true)
   }
 
+  /** Whether a stop has been requested for this `FlowExecution`. */
+  protected final def isStopRequested: Boolean = stopped.get()
+
   /** Returns an optional exception that occurred during execution, if any. */
   def exception: Option[Throwable] = _future.flatMap(_.value).flatMap(_.failed.toOption)
 
@@ -150,7 +153,8 @@ trait FlowExecution {
     _future = try {
       Option(
         executeInternal()
-          .map(_ => ExecutionResult.FINISHED)
+          // A flow that completes after a stop request has been stopped, whatever its result.
+          .map(_ => if (stopped.get()) ExecutionResult.STOPPED else ExecutionResult.FINISHED)
           .recover {
             case _: Throwable if stopped.get() =>
               ExecutionResult.STOPPED
@@ -216,8 +220,25 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
       log"checkpoint location ${MDC(LogKeys.CHECKPOINT_PATH, checkpointPath)}"
     )
     val streamingQuery = SparkSessionUtils.withSqlConf(spark, sqlConf.toList: _*)(startStream())
-    _streamingQuery = Option(streamingQuery)
+    // A stop that arrived while the stream was starting could not see the query yet. Publishing
+    // the query under the lock that stop() takes means that one of the two stops it.
+    val stopAlreadyRequested = synchronized {
+      _streamingQuery = Option(streamingQuery)
+      isStopRequested
+    }
+    if (stopAlreadyRequested) {
+      streamingQuery.stop()
+    }
     Future(streamingQuery.awaitTermination())
+  }
+
+  /** Stops the streaming query of this flow, if it has been started. */
+  override def stop(): Unit = {
+    val query = synchronized {
+      super.stop()
+      _streamingQuery
+    }
+    query.foreach(_.stop())
   }
 }
 

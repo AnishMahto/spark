@@ -647,6 +647,9 @@ private[connect] object PipelinesHandler extends Logging {
       // We will use this variable to store the run failure event if it occurs. This will be set
       // by the event callback.
       @volatile var runFailureEvent = Option.empty[PipelineEvent]
+      // Set when the run is canceled. The run's terminal event is delivered from the thread that
+      // winds the run down, so the cancellation is reported after runPipeline returns.
+      @volatile var runCanceled = false
       // Define a callback which will stream logs back to the SparkConnect client when an internal
       // pipeline event is emitted during pipeline execution. We choose to pass a callback rather
       // the responseObserver to the pipelines execution code so that the pipelines module does not
@@ -658,8 +661,7 @@ private[connect] object PipelinesHandler extends Logging {
           // propagated to the SparkConnect client. This special handling ensures that the client
           // does not see the same error twice for a failed run.
           case RunProgress(state) if state == FAILED => runFailureEvent = Some(event)
-          case RunProgress(state) if state == CANCELED =>
-            throw new RuntimeException("Pipeline run was canceled.")
+          case RunProgress(state) if state == CANCELED => runCanceled = true
           case _ =>
             eventSender.sendEvent(event)
         }
@@ -687,6 +689,9 @@ private[connect] object PipelinesHandler extends Logging {
       // Rethrow any exceptions that caused the pipeline run to fail so that the exception is
       // propagated back to the SC client / CLI.
       runFailureEvent.foreach(throwRunFailure)
+      if (runCanceled) {
+        throw new RuntimeException("Pipeline run was canceled.")
+      }
     }
   }
 
