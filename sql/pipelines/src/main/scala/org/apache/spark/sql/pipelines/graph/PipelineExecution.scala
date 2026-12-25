@@ -82,12 +82,21 @@ class PipelineExecution(context: PipelineUpdateContext) {
     graphExecution.foreach(_.start())
   }
 
-  /** Starts pipeline execution and waits for it to complete before returning. */
+  /**
+   * Starts pipeline execution and waits for it to complete before returning. After a stop, it
+   * returns once the flows have stopped and the run has been reported, and it throws what the
+   * terminal callback threw on the stopping thread.
+   */
   def runPipeline(): Unit = runLock.synchronized {
+    // The graph this call starts, so that a graph from an earlier call is never consulted.
+    var startedGraph: Option[TriggeredGraphExecution] = None
     try {
       startPipeline()
+      startedGraph = graphExecution
       context.pipelineExecution.awaitCompletion()
     } catch {
+      // A stop that claimed the report reports the run, so the run is not reported again here.
+      case e: Throwable if startedGraph.exists(_.stopReportsOutcome) => throw e
       case e: Throwable =>
         context.eventCallback(
           ConstructPipelineEvent(
@@ -103,6 +112,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
           )
         )
     }
+    startedGraph.flatMap(_.stopReportFailure).foreach(e => throw e)
   }
 
   /** Validates that the pipeline graph can be successfully resolved and validates it. */
@@ -180,7 +190,9 @@ class PipelineExecution(context: PipelineUpdateContext) {
   }
 
   /**
-   * Stops the pipeline execution by stopping the graph execution thread.
+   * Stops the pipeline execution by stopping the graph execution thread and the running flows.
+   * Unless the run has already claimed its own report, the stop then reports it as CANCELED, or
+   * as FAILED if a flow could not be stopped.
    */
   def stopPipeline(): Unit = stopLock.synchronized {
     // The monitor is not held across stop, which joins the control thread. The terminal callback

@@ -17,7 +17,8 @@
 
 package org.apache.spark.sql.pipelines.graph
 
-import java.util.concurrent.{ConcurrentHashMap, Semaphore}
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, Semaphore, TimeoutException,
+  TimeUnit}
 
 import scala.collection.mutable
 import scala.concurrent.duration._
@@ -38,8 +39,9 @@ import org.apache.spark.util.{Clock, SystemClock, ThreadUtils, Utils}
  *
  * @param graphForExecution the graph to execute.
  * @param env the context in which the graph is executed.
- * @param onCompletion a callback to execute after all streams are done. The boolean
- *                     argument is true if the execution was successful.
+ * @param onCompletion a callback that receives the run's terminal outcome once: from the control
+ *                     thread when the run ends on its own, or from a stop once it has stopped
+ *                     the flows.
  * @param clock a clock used to determine the time of execution.
  */
 class TriggeredGraphExecution(
@@ -81,28 +83,57 @@ class TriggeredGraphExecution(
   private var topologicalExecutionThread: Option[Thread] = None
 
   /**
-   * Set once the control thread starts reporting the run's terminal event. Only the control
-   * thread writes it, under `terminalReportLock`.
+   * Who reports the run's terminal event: the control thread, when the run ends on its own, or a
+   * stop that claims it first. Set once, under `terminalReportLock`.
    */
-  private var terminalReportStarted = false
+  private var terminalReporter: Option[TerminalReporter] = None
 
-  /**
-   * Orders a stop's interrupt against the start of the terminal report. A stop interrupts the
-   * control thread only before the report starts, so the report is never interrupted.
-   */
+  /** The thread that claimed the terminal report. Set with `terminalReporter`. */
+  private var terminalReportThread: Option[Thread] = None
+
+  /** Orders a stop against the control thread's report, so that only one of them reports. */
   private val terminalReportLock = new Object
 
+  /** Released once the terminal event has been published, by whichever side reported it. */
+  private val terminalReportPublished = new CountDownLatch(1)
+
+  /** The exception the terminal callback threw while a stop reported the run. */
+  @volatile private var stopReportError: Option[Throwable] = None
+
+  /** Whether a stop claimed the terminal report, so that the stop, not the run, reports it. */
+  private[pipelines] def stopReportsOutcome: Boolean = terminalReportLock.synchronized {
+    terminalReporter.contains(TerminalReporter.Stop)
+  }
+
   /**
-   * Publishes the run's terminal event. The report starts under the lock, so a stop either
-   * interrupts the control thread before the report starts, or waits for the report.
+   * The exception the terminal callback threw on the stopping thread. The stop does not throw it,
+   * so that the run's caller can.
    */
-  private def reportTerminalOutcome(reason: RunTerminationReason): Unit = {
-    terminalReportLock.synchronized {
-      terminalReportStarted = true
-      // An interrupt that a stop delivered before the report started must not reach the report.
+  private[pipelines] def stopReportFailure: Option[Throwable] = stopReportError
+
+  /**
+   * Claims the terminal report for the control thread, unless it has been claimed. A stop
+   * interrupts the control thread only when it claims the report, so an interrupt still pending
+   * here is not from a stop, and it is cleared so that it does not reach the report.
+   */
+  private def claimReportForControlThread(): Boolean = terminalReportLock.synchronized {
+    if (terminalReporter.nonEmpty) {
+      false
+    } else {
+      terminalReporter = Some(TerminalReporter.ControlThread)
+      terminalReportThread = Some(Thread.currentThread())
       Thread.interrupted()
+      true
     }
-    onCompletion(reason)
+  }
+
+  private def publishFromControlThread(reason: RunTerminationReason): Unit = {
+    try onCompletion(reason) finally terminalReportPublished.countDown()
+  }
+
+  /** Publishes the run's terminal event from the control thread, unless it has been claimed. */
+  private def reportTerminalOutcome(reason: RunTerminationReason): Unit = {
+    if (claimReportForControlThread()) publishFromControlThread(reason)
   }
 
   private def buildTopologicalExecutionThread(): Thread = {
@@ -137,20 +168,22 @@ class TriggeredGraphExecution(
     UncaughtExceptionHandler.addHandler(
       thread, {
         // A stop can interrupt a flow during its startup, and the interrupt is rethrown out of the
-        // loop. The run must still report an outcome, so that it does not appear to complete.
-        // Once the terminal report has started, a stop no longer interrupts it, so an
-        // InterruptedException here is not from a stop and the run is not reported again.
-        // Other exceptions keep the base behavior.
-        case _: InterruptedException if terminalReportStarted =>
+        // loop. A stop claims the report before it interrupts, so the stop reports the run. Any
+        // other interrupt still reports an outcome, so that the run does not appear to complete.
+        // Other exceptions keep the base behavior, unless the report has been claimed: by a stop,
+        // which then stops the flows and reports the run once this thread exits, or by a report
+        // whose callback threw, which is not repeated.
         case _: InterruptedException => reportTerminalOutcome(InterruptedRunFailure())
         case _ =>
-          try {
-            stopInternal(stopTopologicalExecutionThread = false)
-          } catch {
-            case ex: Throwable =>
-              logError(s"Exception thrown while stopping the update...", ex)
-          } finally {
-            reportTerminalOutcome(UnexpectedRunFailure())
+          if (claimReportForControlThread()) {
+            try {
+              stopInternal(stopTopologicalExecutionThread = false)
+            } catch {
+              case ex: Throwable =>
+                logError(s"Exception thrown while stopping the update...", ex)
+            } finally {
+              publishFromControlThread(UnexpectedRunFailure())
+            }
           }
       }
     )
@@ -292,8 +325,9 @@ class TriggeredGraphExecution(
         case _: InterruptedException => interrupted = true
       }
     }
-    // Completion wins when every flow is done as the loop ends. Otherwise the loop ended on an
-    // interrupt, which a stop uses, and the run reports that it did not finish.
+    // When every flow is done, the run reports its outcome, unless a stop claimed the report
+    // first. Otherwise the loop ended on an interrupt. A stop that interrupts reports the run
+    // itself, so this reports only an interrupt that did not come from a stop.
     if (allFlowsDone) {
       reportTerminalOutcome(getRunTerminationReason)
     } else {
@@ -417,15 +451,85 @@ class TriggeredGraphExecution(
 
   private def stopInternal(stopTopologicalExecutionThread: Boolean): Unit = {
     super.stop()
-    if (stopTopologicalExecutionThread) {
-      topologicalExecutionThread.filter(_.isAlive).foreach { t =>
-        // Once the report has started, a stop waits for it rather than interrupting it.
-        terminalReportLock.synchronized {
-          if (!terminalReportStarted) t.interrupt()
-        }
-        stopThread(t)
+    if (!stopTopologicalExecutionThread) {
+      stopRunningAndQueuedFlows()
+    } else if (claimReportForStop()) {
+      stopAndReportOutcome()
+    } else {
+      // The control thread or an earlier stop reports the run. Wait for that report, so that a
+      // stop returns only once the run has been reported, then stop any flow still running.
+      topologicalExecutionThread.foreach { thread =>
+        stopThread(thread)
+        awaitTerminalReport()
       }
+      stopRunningAndQueuedFlows()
     }
+  }
+
+  /**
+   * Claims the terminal report for a stop and interrupts the control thread, unless the control
+   * thread or another stop has claimed the report. The control thread then reports nothing. A run
+   * whose control thread never started has been reported by its caller, so a stop does not
+   * report it.
+   */
+  private def claimReportForStop(): Boolean = terminalReportLock.synchronized {
+    val claimed = terminalReporter.isEmpty && topologicalExecutionThread.nonEmpty
+    if (claimed) {
+      terminalReporter = Some(TerminalReporter.Stop)
+      terminalReportThread = Some(Thread.currentThread())
+      topologicalExecutionThread.foreach(_.interrupt())
+    }
+    claimed
+  }
+
+  /**
+   * Stops the control thread and then the flows, and reports the run as CANCELED, or as FAILED if
+   * they could not be stopped. The stopping thread is not the run's caller, so an exception from
+   * the callback is kept for the caller rather than thrown. A failure to stop is thrown after the
+   * report.
+   */
+  private def stopAndReportOutcome(): Unit = {
+    val stopFailure =
+      try {
+        topologicalExecutionThread.foreach(stopThread)
+        stopRunningAndQueuedFlows()
+        None
+      } catch {
+        case e: Throwable => Some(e)
+      }
+    val reason = stopFailure match {
+      case None => RunCanceled()
+      case Some(RunTerminationException(failure)) => failure
+      case Some(e) => FailureStoppingFlow(Seq.empty, Some(e))
+    }
+    try {
+      onCompletion(reason)
+    } catch {
+      case NonFatal(e) =>
+        logWarning("The terminal callback failed while a stop reported the run.", e)
+        stopReportError = Some(e)
+    } finally {
+      terminalReportPublished.countDown()
+    }
+    stopFailure.foreach(throw _)
+  }
+
+  /**
+   * Waits, bounded by the termination timeout, for the terminal event to be published. A terminal
+   * callback that stops the run runs on the thread that publishes the report, so it does not wait.
+   */
+  private def awaitTerminalReport(): Unit = {
+    val timeoutMs = env.spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
+    val publishing = terminalReportLock.synchronized {
+      terminalReportThread.contains(Thread.currentThread())
+    }
+    if (!publishing && !terminalReportPublished.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+      throw new TimeoutException("Timed out waiting for the run's terminal event to be published.")
+    }
+  }
+
+  /** Skips the queued flows and stops the running ones. Throws if any flow fails to stop. */
+  private def stopRunningAndQueuedFlows(): Unit = {
     flowsWithState(StreamState.QUEUED).foreach(recordSkippedIfSelected)
 
     val flowsFailedToStop = ThreadUtils
@@ -448,7 +552,11 @@ class TriggeredGraphExecution(
   }
 
   override def awaitCompletion(): Unit = {
-    topologicalExecutionThread.foreach(_.join)
+    topologicalExecutionThread.foreach { thread =>
+      thread.join()
+      // A stop reports the run after the control thread exits, once it has stopped the flows.
+      awaitTerminalReport()
+    }
   }
 
   override def stop(): Unit = { stopInternal(stopTopologicalExecutionThread = true) }
@@ -479,6 +587,13 @@ case class TriggeredFailureInfo(
 }
 
 object TriggeredGraphExecution {
+
+  /** The side that reports a run's terminal event. */
+  private sealed trait TerminalReporter
+  private object TerminalReporter {
+    case object ControlThread extends TerminalReporter
+    case object Stop extends TerminalReporter
+  }
 
   /**
    * Picks the run-termination reason from the flows whose execution was stopped because they
