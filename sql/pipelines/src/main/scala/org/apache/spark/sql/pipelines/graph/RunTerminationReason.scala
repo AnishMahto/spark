@@ -55,6 +55,13 @@ case class RunCompletion() extends RunTerminationReason {
   override def cause: Option[Throwable] = None
 }
 
+/** Indicates that a run was stopped on request, and that its flows have stopped. */
+case class RunCanceled() extends RunTerminationReason {
+  override def terminalState: RunState = RunState.CANCELED
+  override def message: String = s"Run is $terminalState."
+  override def cause: Option[Throwable] = None
+}
+
 // ===============================================================
 // ======================= Run failures ==========================
 // ===============================================================
@@ -107,8 +114,13 @@ abstract class FailureStoppingOperation extends RunFailure {
   def operation: String
 }
 
-/** Indicates that there was a failure while stopping the flow. */
-case class FailureStoppingFlow(flowIdentifiers: Seq[TableIdentifier])
+/**
+ * Indicates that there was a failure while stopping the flow. `cause` is set when the stop failed
+ * for a reason other than the listed flows, such as a control thread that did not exit in time.
+ */
+case class FailureStoppingFlow(
+    flowIdentifiers: Seq[TableIdentifier],
+    override val cause: Option[Throwable] = None)
     extends FailureStoppingOperation {
   override def isFatal: Boolean = false
   override def operation: String = "flow execution"
@@ -121,7 +133,6 @@ case class FailureStoppingFlow(flowIdentifiers: Seq[TableIdentifier])
       s"Run is $terminalState since stopping flow execution has failed."
     }
   }
-  override def cause: Option[Throwable] = None
 }
 
 /**
@@ -136,8 +147,9 @@ case class UnexpectedRunFailure() extends RunFailure {
 }
 
 /**
- * Reported when a stop interrupts a run before all of its flows complete. The interruption is a
- * failure rather than a success, so a run that did not finish never reads as complete.
+ * Reported when the run's control thread is interrupted before all of its flows complete. A stop
+ * does not interrupt it, so the interruption is a failure rather than a cancellation, and a run
+ * that did not finish never reads as complete.
  */
 case class InterruptedRunFailure() extends RunFailure {
   override def isFatal: Boolean = false

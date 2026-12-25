@@ -41,12 +41,6 @@ class PipelineExecution(context: PipelineUpdateContext) {
    */
   private val runLock = new Object
 
-  /**
-   * Serializes stops. stopPipeline does not hold the monitor across a stop, so without this lock
-   * two concurrent stops could both stop the same flows.
-   */
-  private val stopLock = new Object
-
   /** [Visible for testing] */
   private[pipelines] var graphExecution: Option[TriggeredGraphExecution] = None
 
@@ -82,12 +76,28 @@ class PipelineExecution(context: PipelineUpdateContext) {
     graphExecution.foreach(_.start())
   }
 
-  /** Starts pipeline execution and waits for it to complete before returning. */
+  /**
+   * Starts pipeline execution and waits for it to complete before returning. Once the run has
+   * started, this returns after its flows are done or stopped and the run has been reported, and
+   * rethrows an exception that the terminal event's callback threw.
+   */
   def runPipeline(): Unit = runLock.synchronized {
+    // Set once this call has started its graph, so a call that fails to start never consults the
+    // graph of an earlier call.
+    var startedGraph: Option[TriggeredGraphExecution] = None
     try {
       startPipeline()
+      startedGraph = graphExecution
       context.pipelineExecution.awaitCompletion()
     } catch {
+      case _: InterruptedException if startedGraph.nonEmpty =>
+        // An interrupt cancels the run, as Spark Connect does to cancel an operation. The run is
+        // stopped as by stopPipeline, and this still waits for its flows to stop and the run to be
+        // reported. The interrupt is not restored, since the run's events are still delivered.
+        startedGraph.foreach { graph =>
+          graph.requestStop()
+          awaitCompletionUninterruptibly(graph)
+        }
       case e: Throwable =>
         context.eventCallback(
           ConstructPipelineEvent(
@@ -102,6 +112,20 @@ class PipelineExecution(context: PipelineUpdateContext) {
             level = EventLevel.ERROR
           )
         )
+    }
+    startedGraph.flatMap(_.terminalCallbackFailure).foreach(throw _)
+  }
+
+  /** Waits for the run even if interrupted again, so that a canceled run is still reported. */
+  private def awaitCompletionUninterruptibly(graph: TriggeredGraphExecution): Unit = {
+    var completed = false
+    while (!completed) {
+      try {
+        graph.awaitCompletion()
+        completed = true
+      } catch {
+        case _: InterruptedException =>
+      }
     }
   }
 
@@ -180,11 +204,18 @@ class PipelineExecution(context: PipelineUpdateContext) {
   }
 
   /**
-   * Stops the pipeline execution by stopping the graph execution thread.
+   * Stops the pipeline execution. Called from the run's control thread or a flow event callback,
+   * from a thread that is stopping a flow for the run's wind-down, or from the run's terminal
+   * callback, this only requests the stop. Called from another thread, it waits for the control
+   * thread to stop the run's flows, report and exit, bounded by the termination timeout, and once
+   * more per batch of flow stops if the control thread is winding down by then. If the control
+   * thread has not begun its wind-down in time, this thread stops the flows and reports the run,
+   * then throws the TimeoutException. Those steps also wait for an event callback in progress,
+   * since flow events are recorded one at a time. Concurrent stops all wait for the same wind-down.
    */
-  def stopPipeline(): Unit = stopLock.synchronized {
-    // The monitor is not held across stop, which joins the control thread. The terminal callback
-    // can call executionStarted, which takes the monitor, so holding it would stall the join.
+  def stopPipeline(): Unit = {
+    // The monitor is not held across stop, which waits for the control thread. The terminal
+    // callback can call executionStarted, which takes the monitor, so holding it would stall it.
     val execution = synchronized {
       graphExecution.getOrElse(
         throw new IllegalStateException(

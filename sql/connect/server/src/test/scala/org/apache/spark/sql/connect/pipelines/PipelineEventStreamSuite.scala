@@ -74,6 +74,57 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
     }
   }
 
+  test("a stopped run ends the client's StartRun with the cancellation error") {
+    withRawBlockingStub { implicit stub =>
+      val graphId = createDataflowGraph
+      val pipeline = new TestPipelineDefinition(graphId) {
+        createTable(
+          name = "a",
+          outputType = proto.OutputType.MATERIALIZED_VIEW,
+          sql = Some("SELECT * FROM RANGE(1)"))
+        // The stream's only row sleeps, so the run is still executing when it is stopped. The stop
+        // of the stream interrupts the sleep.
+        createTable(
+          name = "b",
+          outputType = proto.OutputType.TABLE,
+          sql = Some(
+            "SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept FROM STREAM a"))
+      }
+      registerPipelineOutputs(pipeline)
+
+      val capturedEvents = new ArrayBuffer[PipelineEvent]()
+      withClient { client =>
+        val startRunRequest = buildStartRunPlan(
+          proto.PipelineCommand.StartRun
+            .newBuilder()
+            .setDataflowGraphId(graphId)
+            .setStorage(storageRoot)
+            .build())
+        val error = intercept[Exception] {
+          val responseIterator = client.execute(startRunRequest)
+          while (responseIterator.hasNext) {
+            val response = responseIterator.next()
+            if (response.hasPipelineEventResult) {
+              val event = response.getPipelineEventResult.getEvent
+              capturedEvents.append(event)
+              if (event.getMessage.contains("Flow spark_catalog.default.b is RUNNING")) {
+                // Stops the run as closing the client's session does.
+                getDefaultSessionHolder.removeAllPipelineExecutions()
+              }
+            }
+          }
+        }
+        assert(
+          Option(error.getMessage).exists(_.contains("Pipeline run was canceled.")),
+          s"The client got: $error")
+        val messages = capturedEvents.map(_.getMessage)
+        assert(
+          messages.exists(_.contains("spark_catalog.default.b' has STOPPED")),
+          s"The client got no STOPPED event for the stream: $messages")
+      }
+    }
+  }
+
   test("flow resolution failure") {
     val dryOptions = Seq(true, false)
 

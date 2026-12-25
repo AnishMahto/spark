@@ -184,6 +184,27 @@ class FlowProgressEventLogger(eventCallback: PipelineEvent => Unit) extends Logg
   }
 
   /**
+   * Records flow progress events with flow status as SKIPPED at WARN level, for a queued flow that
+   * is skipped because the run is stopping.
+   */
+  def recordSkippedOnStop(flow: ResolvedFlow): Unit = synchronized {
+    eventCallback(
+      ConstructPipelineEvent(
+        origin = PipelineEventOrigin(
+          flowName = Option(flow.displayName),
+          datasetName = None,
+          sourceCodeLocation = Option(flow.origin)
+        ),
+        level = EventLevel.WARN,
+        message = s"Flow '${flow.displayName}' SKIPPED because the run was stopped.",
+        details = FlowProgress(FlowStatus.SKIPPED)
+      )
+    )
+    runningFlows.remove(flow.identifier)
+    knownIdleFlows.remove(flow.identifier)
+  }
+
+  /**
    * Records flow progress events with flow status as SKIPPED. For flows skipped because of
    * upstream failures use [[recordSkippedOnUpStreamFailure]] function.
    */
