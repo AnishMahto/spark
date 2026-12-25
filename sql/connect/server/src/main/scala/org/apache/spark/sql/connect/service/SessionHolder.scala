@@ -25,6 +25,7 @@ import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 import scala.util.Try
+import scala.util.control.NonFatal
 
 import com.google.common.base.Ticker
 import com.google.common.cache.{Cache, CacheBuilder}
@@ -567,25 +568,24 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       })
   }
 
-  /** Stops the pipeline execution and removes it from the cache. */
-  private def removeCachedPipelineExecution(graphId: String): Unit = {
-    pipelineExecutions.compute(
-      graphId,
-      (_, context) => {
-        if (context.pipelineExecution.executionStarted) {
-          context.pipelineExecution.stopPipeline()
-        }
-        // Remove the execution.
-        null
-      })
-  }
-
   /** Stops all pipeline executions and clears the pipeline execution cache. */
   def removeAllPipelineExecutions(): Unit = {
-    pipelineExecutions.forEach((graphId, _) => {
-      removeCachedPipelineExecution(graphId)
-    })
+    val executions = pipelineExecutions.values().asScala.map(_.pipelineExecution).toSeq
     pipelineExecutions.clear()
+    // Every stop is requested before any is waited for, so that a slow or failing stop of one run
+    // does not delay or prevent the others.
+    executions.foreach(_.requestStop())
+    var interrupted = false
+    executions.filter(_.executionStarted).foreach { execution =>
+      try {
+        execution.stopPipeline()
+      } catch {
+        case e if NonFatal(e) || e.isInstanceOf[InterruptedException] =>
+          interrupted ||= e.isInstanceOf[InterruptedException]
+          logWarning("Failed to stop a pipeline execution.", e)
+      }
+    }
+    if (interrupted) Thread.currentThread().interrupt()
   }
 
   /**

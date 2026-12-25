@@ -24,7 +24,7 @@ import com.google.protobuf.Descriptors.FieldDescriptor
 import com.google.protobuf.Message
 import io.grpc.stub.StreamObserver
 
-import org.apache.spark.SparkException
+import org.apache.spark.{SparkException, SparkSQLException}
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.{ExecutePlanResponse, PipelineCommandResult, Relation, ResolvedIdentifier}
 import org.apache.spark.connect.proto.PipelineCommand.DefineFlow.AutoCdcFlowDetails
@@ -659,7 +659,7 @@ private[connect] object PipelinesHandler extends Logging {
           // does not see the same error twice for a failed run.
           case RunProgress(state) if state == FAILED => runFailureEvent = Some(event)
           case RunProgress(state) if state == CANCELED =>
-            throw new RuntimeException("Pipeline run was canceled.")
+            throw new SparkSQLException("OPERATION_CANCELED", Map.empty)
           case _ =>
             eventSender.sendEvent(event)
         }

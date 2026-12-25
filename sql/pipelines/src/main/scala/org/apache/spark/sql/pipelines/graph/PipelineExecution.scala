@@ -35,33 +35,18 @@ import org.apache.spark.sql.pipelines.logging.{
 class PipelineExecution(context: PipelineUpdateContext) {
 
   /**
-   * Serializes runs and dry runs. It is separate from the monitor, because a run waits for its
-   * graph to finish. executionStarted takes the monitor during a run, and stopPipeline takes it
-   * only to read the graph.
+   * [Visible for testing] Read without the monitor, which a run holds until it ends, so that a stop
+   * reaches the run.
    */
-  private val runLock = new Object
+  @volatile private[pipelines] var graphExecution: Option[TriggeredGraphExecution] = None
 
-  /**
-   * Serializes stops. stopPipeline does not hold the monitor across a stop, so without this lock
-   * two concurrent stops could both stop the same flows.
-   */
-  private val stopLock = new Object
-
-  /** [Visible for testing] */
-  private[pipelines] var graphExecution: Option[TriggeredGraphExecution] = None
-
-  def executionStarted: Boolean = synchronized { graphExecution.nonEmpty }
+  def executionStarted: Boolean = graphExecution.nonEmpty
 
   /**
    * Starts the pipeline execution by initializing the graph and starting the graph execution
    * thread. This function does not block on the completion of the graph execution thread.
    */
-  def startPipeline(): Unit = runLock.synchronized {
-    startGraph()
-  }
-
-  /** Initializes and starts the graph under the monitor, which stopPipeline also takes. */
-  private def startGraph(): Unit = synchronized {
+  def startPipeline(): Unit = synchronized {
     // Initialize the graph.
     val resolvedGraph = resolveGraph()
     // Reject FILE columns that a table cannot store before State.reset rolls any checkpoint, so a
@@ -82,12 +67,24 @@ class PipelineExecution(context: PipelineUpdateContext) {
     graphExecution.foreach(_.start())
   }
 
-  /** Starts pipeline execution and waits for it to complete before returning. */
-  def runPipeline(): Unit = runLock.synchronized {
+  /**
+   * Starts pipeline execution and waits for it to complete before returning. Rethrows an exception
+   * that the run's terminal event callback threw.
+   */
+  def runPipeline(): Unit = synchronized {
+    // Only the graph that this call started, so a failed start never rethrows an earlier failure.
+    var startedGraph: Option[TriggeredGraphExecution] = None
     try {
       startPipeline()
+      startedGraph = graphExecution
       context.pipelineExecution.awaitCompletion()
     } catch {
+      case _: InterruptedException if startedGraph.nonEmpty =>
+        // Spark Connect interrupts an operation to cancel it.
+        startedGraph.foreach { graph =>
+          graph.requestStop()
+          graph.awaitCompletionUninterruptibly()
+        }
       case e: Throwable =>
         context.eventCallback(
           ConstructPipelineEvent(
@@ -103,10 +100,11 @@ class PipelineExecution(context: PipelineUpdateContext) {
           )
         )
     }
+    startedGraph.flatMap(_.terminalCallbackFailure).foreach(throw _)
   }
 
   /** Validates that the pipeline graph can be successfully resolved and validates it. */
-  def dryRunPipeline(): Unit = runLock.synchronized {
+  def dryRunPipeline(): Unit = synchronized {
     resolveGraph()
     context.eventCallback(
       constructTerminationEvent(RunCompletion())
@@ -179,19 +177,21 @@ class PipelineExecution(context: PipelineUpdateContext) {
     }
   }
 
+  /** Requests a stop of the run, without waiting for it. */
+  def requestStop(): Unit = graphExecution.foreach(_.requestStop())
+
   /**
-   * Stops the pipeline execution by stopping the graph execution thread.
+   * Stops the pipeline execution, waiting up to the termination timeout for the run's flows to
+   * stop and the run to be reported. From the run's control thread or a flow event callback, this
+   * only requests the stop.
    */
-  def stopPipeline(): Unit = stopLock.synchronized {
-    // The monitor is not held across stop, which joins the control thread. The terminal callback
-    // can call executionStarted, which takes the monitor, so holding it would stall the join.
-    val execution = synchronized {
-      graphExecution.getOrElse(
+  def stopPipeline(): Unit = {
+    graphExecution
+      .getOrElse(
         throw new IllegalStateException(
           "Pipeline execution has not started yet."
         )
       )
-    }
-    execution.stop()
+      .stop()
   }
 }

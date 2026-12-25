@@ -43,7 +43,7 @@ import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.connect.planner.{PythonStreamingQueryListener, SparkConnectPlanner, StreamingForeachBatchHelper}
 import org.apache.spark.sql.connect.planner.StreamingForeachBatchHelper.ForeachBatchCleaner
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.pipelines.graph.{DataflowGraph, PipelineUpdateContextImpl}
+import org.apache.spark.sql.pipelines.graph.{DataflowGraph, PipelineExecution, PipelineUpdateContextImpl}
 import org.apache.spark.sql.pipelines.logging.PipelineEvent
 import org.apache.spark.sql.streaming.StreamingQueryListener
 import org.apache.spark.sql.test.SharedSparkSession
@@ -806,6 +806,45 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     assert(
       sessionHolder.getPipelineExecution(graphId).isEmpty,
       "pipeline execution was not removed")
+  }
+
+  test("Closing a session stops each pipeline execution even if a stop fails") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    val requested = mutable.ArrayBuffer[String]()
+    val stopped = mutable.ArrayBuffer[String]()
+    val requestedAtWaits = mutable.ArrayBuffer[Int]()
+    Seq("first_graph", "second_graph").foreach { graphId =>
+      val pipelineUpdateContext = new PipelineUpdateContextImpl(
+        new DataflowGraph(Seq(), Seq(), Seq(), Seq()),
+        (_: PipelineEvent) => None,
+        storageRoot = "file:///test_storage_root") {
+        override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
+          override def executionStarted: Boolean = true
+          override def requestStop(): Unit = requested.synchronized { requested += graphId }
+          override def stopPipeline(): Unit = {
+            requestedAtWaits.synchronized { requestedAtWaits += requested.size }
+            stopped.synchronized { stopped += graphId }
+            throw new TimeoutException(s"The stop of $graphId timed out.")
+          }
+        }
+      }
+      sessionHolder.cachePipelineExecution(graphId, pipelineUpdateContext)
+    }
+    val graphId = sessionHolder.dataflowGraphRegistry.createDataflowGraph(
+      defaultCatalog = "spark_catalog",
+      defaultDatabase = "default",
+      defaultSqlConf = Map.empty)
+
+    sessionHolder.close()
+
+    assert(requested.sorted == Seq("first_graph", "second_graph"), s"Requested: $requested")
+    assert(stopped.sorted == Seq("first_graph", "second_graph"), s"Stopped: $stopped")
+    assert(requestedAtWaits == Seq(2, 2), s"Stops requested before each wait: $requestedAtWaits")
+    assert(sessionHolder.getPipelineExecution("first_graph").isEmpty)
+    assert(sessionHolder.getPipelineExecution("second_graph").isEmpty)
+    // The cleanup that follows the pipeline stops ran too.
+    assert(sessionHolder.dataflowGraphRegistry.getDataflowGraph(graphId).isEmpty)
   }
 
   gridTest("Actively cache data source reads")(Seq(true, false)) { enabled =>
