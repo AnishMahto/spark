@@ -111,6 +111,8 @@ class PipelineExecution(context: PipelineUpdateContext) {
     enterRun()
     try {
       for (_ <- stage(Initializing)(resolveGraph())) {
+        // A pending interrupt of the caller is a stop, as it is at a stage boundary.
+        if (Thread.currentThread().isInterrupted) requestStop()
         report(constructTerminationEvent(if (stopRequested) RunCanceled() else RunCompletion()))
       }
     } finally {

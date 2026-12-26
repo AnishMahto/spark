@@ -1794,4 +1794,23 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("a dry run whose resolution is interrupted reports CANCELED") {
+    val caller = Thread.currentThread()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "from_range",
+        query = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+          // Resolution runs on other threads, so the caller is interrupted, not the one resolving.
+          caller.interrupt()
+          spark.range(3).logicalPlan
+        })
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    try {
+      updateContext.pipelineExecution.dryRunPipeline()
+      assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
+    } finally {
+      Thread.interrupted()
+    }
+  }
 }
