@@ -207,6 +207,56 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
     }
   }
 
+  test("releasing the client's session stops its run's stream before the release returns") {
+    withRawBlockingStub { implicit stub =>
+      val graphId = createDataflowGraph
+      val pipeline = new TestPipelineDefinition(graphId) {
+        createTable(
+          name = "a",
+          outputType = proto.OutputType.MATERIALIZED_VIEW,
+          sql = Some("SELECT * FROM RANGE(1)"))
+        createTable(
+          name = "b",
+          outputType = proto.OutputType.TABLE,
+          sql = Some(
+            "SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept FROM STREAM a"))
+      }
+      registerPipelineOutputs(pipeline)
+      val session = getDefaultSessionHolder.session
+      @volatile var streamsActiveAfterRelease: Option[Boolean] = None
+      @volatile var releaseMillis = Long.MaxValue
+      withClient { client =>
+        val startRunRequest = buildStartRunPlan(
+          proto.PipelineCommand.StartRun
+            .newBuilder()
+            .setDataflowGraphId(graphId)
+            .setStorage(storageRoot)
+            .build())
+        // Releasing the session ends the request, so the client is promised no particular error.
+        intercept[Exception] {
+          val responseIterator = client.execute(startRunRequest)
+          while (responseIterator.hasNext) {
+            val response = responseIterator.next()
+            if (response.hasPipelineEventResult &&
+                response.getPipelineEventResult.getEvent.getMessage
+                  .contains("Flow spark_catalog.default.b is RUNNING")) {
+              val start = System.nanoTime()
+              client.releaseSession()
+              releaseMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+              streamsActiveAfterRelease = Some(session.streams.active.nonEmpty)
+            }
+          }
+        }
+      }
+      assert(
+        streamsActiveAfterRelease.contains(false),
+        s"After the release returned, streams active: $streamsActiveAfterRelease")
+      // The stream's row sleeps for two minutes, so a release that waits for the run to finish on
+      // its own takes that long.
+      assert(releaseMillis < 60 * 1000, s"The release took $releaseMillis ms.")
+    }
+  }
+
   test("flow resolution failure") {
     val dryOptions = Seq(true, false)
 
