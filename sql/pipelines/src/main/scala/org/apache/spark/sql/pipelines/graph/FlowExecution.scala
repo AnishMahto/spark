@@ -152,7 +152,8 @@ trait FlowExecution {
     _future = try {
       Option(
         executeInternal()
-          .map(_ => ExecutionResult.FINISHED)
+          // A flow whose write finishes while it is being stopped gets one terminal status.
+          .map(_ => if (stopped.get()) ExecutionResult.STOPPED else ExecutionResult.FINISHED)
           .recover {
             case _: Throwable if stopped.get() =>
               ExecutionResult.STOPPED
