@@ -21,6 +21,7 @@ import java.util.concurrent.ConcurrentHashMap
 import scala.concurrent.ExecutionContext
 import scala.jdk.CollectionConverters._
 import scala.util.{Failure, Success}
+import scala.util.control.NonFatal
 
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -172,7 +173,15 @@ abstract class GraphExecution(
           )
           throw e
       }
-      env.flowProgressEventLogger.recordStop(flow)
+      try {
+        env.flowProgressEventLogger.recordStop(flow)
+      } catch {
+        // The flow has stopped, so a failing STOPPED callback does not make it fail to stop. It is
+        // logged as a failing SKIPPED callback is, and does not change the run's outcome.
+        case e if NonFatal(e) || e.isInstanceOf[InterruptedException] =>
+          logWarning(
+            log"Failed to record that ${MDC(LogKeys.FLOW_NAME, pf.identifier)} was stopped", e)
+      }
       logInfo(log"Stopped ${MDC(LogKeys.FLOW_NAME, pf.identifier)}")
     } else {
       logWarning(

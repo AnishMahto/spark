@@ -239,22 +239,25 @@ class FlowProgressEventLogger(eventCallback: PipelineEvent => Unit) extends Logg
       message: Option[String] = None,
       cause: Option[Throwable] = None
   ): Unit = synchronized {
-    eventCallback(
-      ConstructPipelineEvent(
-        origin = PipelineEventOrigin(
-          flowName = Option(flow.displayName),
-          datasetName = None,
-          sourceCodeLocation = Option(flow.origin)
-        ),
-        level = EventLevel.INFO,
-        message = message.getOrElse(s"Flow '${flow.displayName}' has STOPPED."),
-        details = FlowProgress(FlowStatus.STOPPED),
-        exception = cause
+    try {
+      eventCallback(
+        ConstructPipelineEvent(
+          origin = PipelineEventOrigin(
+            flowName = Option(flow.displayName),
+            datasetName = None,
+            sourceCodeLocation = Option(flow.origin)
+          ),
+          level = EventLevel.INFO,
+          message = message.getOrElse(s"Flow '${flow.displayName}' has STOPPED."),
+          details = FlowProgress(FlowStatus.STOPPED),
+          exception = cause
+        )
       )
-    )
-    // Once a flow is stopped, remove it from running and idle.
-    runningFlows.remove(flow.identifier)
-    knownIdleFlows.remove(flow.identifier)
+    } finally {
+      // Once a flow is stopped, remove it from running and idle, even if its callback fails.
+      runningFlows.remove(flow.identifier)
+      knownIdleFlows.remove(flow.identifier)
+    }
   }
 
   /** Records flow progress events with flow status as IDLE. */

@@ -820,7 +820,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a flow whose STOPPED event is interrupted is reported as failing to stop") {
+  test("a flow whose STOPPED event callback is interrupted is still stopped") {
     resetGate()
     val input = newStreamingInput()
     val updateContext = new TestPipelineUpdateContext(
@@ -837,13 +837,12 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "30000") {
       updateContext.pipelineExecution.startPipeline()
       assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
-      val thrown =
-        intercept[RunTerminationException](updateContext.pipelineExecution.stopPipeline())
+      // The stop succeeds: the flow has stopped, and only its STOPPED callback failed.
+      updateContext.pipelineExecution.stopPipeline()
 
-      val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier("interrupted_stream")))
-      assert(thrown.reason == expected, s"The stop threw ${thrown.reason}.")
+      assert(flowStatuses(updateContext).contains(FlowStatus.STOPPED), "The flow was not stopped.")
       val states = runStates(updateContext)
-      assert(states == Seq(RunState.FAILED), s"The run reported $states.")
+      assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
       assert(spark.streams.active.isEmpty, s"Streams are active: ${spark.streams.active.toSeq}")
     }
   }
