@@ -17,7 +17,14 @@
 
 package org.apache.spark.sql.pipelines.graph
 
-import java.util.concurrent.{Callable, ConcurrentHashMap, CountDownLatch, Semaphore, TimeUnit}
+import java.util.concurrent.{
+  Callable,
+  ConcurrentHashMap,
+  CountDownLatch,
+  Semaphore,
+  TimeoutException,
+  TimeUnit
+}
 
 import scala.collection.mutable
 import scala.concurrent.duration._
@@ -41,12 +48,17 @@ import org.apache.spark.util.{Clock, SystemClock, ThreadUtils, Utils}
  * @param env the context in which the graph is executed.
  * @param onCompletion called once with the run's outcome, after its flows are done or stopped.
  * @param clock a clock used to determine the time of execution.
+ * @param stopSignal counted down to stop the run. The control thread waits on it between polls,
+ *                   so a stop wakes it rather than interrupting a query's startup.
+ * @param doneSignal counted down once the run has reported its outcome.
  */
 class TriggeredGraphExecution(
     graphForExecution: DataflowGraph,
     env: PipelineUpdateContext,
     onCompletion: RunTerminationReason => Unit = _ => (),
-    clock: Clock = new SystemClock()
+    clock: Clock = new SystemClock(),
+    stopSignal: CountDownLatch = new CountDownLatch(1),
+    doneSignal: CountDownLatch = new CountDownLatch(1)
 ) extends GraphExecution(graphForExecution, env) {
 
   /**
@@ -80,12 +92,6 @@ class TriggeredGraphExecution(
   /** The control thread responsible for topologically executing flows. */
   @volatile private var topologicalExecutionThread: Option[Thread] = None
 
-  /**
-   * Counted down to stop the run. The control thread waits on it between polls, so a stop wakes
-   * it instead of interrupting it, which could leave a starting query untracked.
-   */
-  private val stopSignal = new CountDownLatch(1)
-
   private def stopRequested: Boolean = stopSignal.getCount == 0
 
   private[graph] def requestStop(): Unit = stopSignal.countDown()
@@ -94,18 +100,11 @@ class TriggeredGraphExecution(
 
   @volatile private var reportedOutcome: Option[RunTerminationReason] = None
 
-  @volatile private var callbackFailure: Option[Throwable] = None
-
-  /** The exception `onCompletion` threw, for the run's caller to rethrow. */
-  private[graph] def terminalCallbackFailure: Option[Throwable] = callbackFailure
-
   private def reportTerminalOutcome(reason: RunTerminationReason): Unit = {
     if (reportedOutcome.isEmpty) {
       reportedOutcome = Some(reason)
       Thread.interrupted() // An interrupt is not a stop, and must not reach the callback.
-      try onCompletion(reason) catch {
-        case e if NonFatal(e) || e.isInstanceOf[InterruptedException] => callbackFailure = Some(e)
-      }
+      try onCompletion(reason) finally doneSignal.countDown()
     }
   }
 
@@ -135,7 +134,6 @@ class TriggeredGraphExecution(
   }
 
   override def start(): Unit = {
-    super.start()
     // If tablesToUpdate is empty, queue all flows; Otherwise, queue flows for which the
     // destination tables are specified in tablesToUpdate.
     env.refreshFlows
@@ -155,7 +153,13 @@ class TriggeredGraphExecution(
       windDownAndReport(if (stopRequested) RunCanceled() else UnexpectedRunFailure())
     })
     topologicalExecutionThread = Some(thread)
-    thread.start()
+    // The listener is registered only once the control thread that removes it is about to start.
+    super.start()
+    try thread.start() catch {
+      case e: Throwable =>
+        super.stop()
+        throw e
+    }
   }
 
   /** Used to control how many flows are executing at once. */
@@ -471,21 +475,27 @@ class TriggeredGraphExecution(
   }
 
   /**
-   * Stops the run and waits up to the termination timeout for the control thread to stop the
-   * flows and report the run. On the control thread, or in a flow event callback, which holds the
-   * event logger that the control thread needs to stop the flows, this only requests the stop.
+   * Stops the run and waits up to the termination timeout for the run to report its outcome. On
+   * the control thread, or in a flow event callback, which holds the event logger that the control
+   * thread needs to stop the flows, this only requests the stop.
    */
   override def stop(): Unit = {
+    // Read before the stop is requested, so a run that ends during this call still reports its
+    // flows that failed to stop to this caller.
+    val wasRunning = doneSignal.getCount > 0
     requestStop()
-    if (!Thread.holdsLock(env.flowProgressEventLogger)) {
-      topologicalExecutionThread.filter(_.isAlive).foreach { t =>
-        stopThread(t)
-        if (flowsFailedToStop.nonEmpty) {
-          throw RunTerminationException(FailureStoppingFlow(flowsFailedToStop))
-        }
+    val fromRun = onControlThread || Thread.holdsLock(env.flowProgressEventLogger)
+    if (wasRunning && !fromRun) {
+      TriggeredGraphExecution.awaitStopped(
+        doneSignal,
+        env.spark.sessionState.conf.timeoutMsForTerminationJoinAndLock)
+      if (flowsFailedToStop.nonEmpty) {
+        throw RunTerminationException(FailureStoppingFlow(flowsFailedToStop))
       }
     }
   }
+
+  private def onControlThread: Boolean = topologicalExecutionThread.contains(Thread.currentThread())
 
   override def getRunTerminationReason: RunTerminationReason = {
     if (reportedOutcome.nonEmpty) {
@@ -516,6 +526,16 @@ case class TriggeredFailureInfo(
 }
 
 object TriggeredGraphExecution {
+
+  /**
+   * Waits for a run to report its outcome after a stop. Giving up leaves the run to report once its
+   * control thread, or its setup, reaches the stop.
+   */
+  private[graph] def awaitStopped(doneSignal: CountDownLatch, timeoutMs: Long): Unit = {
+    if (!doneSignal.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+      throw new TimeoutException("Failed to stop the update before the termination timeout.")
+    }
+  }
 
   /**
    * Picks the run-termination reason from the flows whose execution was stopped because they

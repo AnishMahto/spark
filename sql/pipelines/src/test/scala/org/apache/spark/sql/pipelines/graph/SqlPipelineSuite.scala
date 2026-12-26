@@ -1107,8 +1107,12 @@ class SqlPipelineSuite extends PipelineTest with SharedSparkSession {
 
         spark.sql(s"INSERT INTO $externalTableIdent VALUES ('a', timestamp_seconds(20))")
 
-        updateContext.pipelineExecution.runPipeline()
-        updateContext.pipelineExecution.awaitCompletion()
+        // A run is single use, so the next run of the same graph is a new run with its own context.
+        val nextUpdateContext = new PipelineUpdateContextImpl(
+          unresolvedDataflowGraph, eventCallback = _ => (),
+          storageRoot = storageRoot)
+        nextUpdateContext.pipelineExecution.runPipeline()
+        nextUpdateContext.pipelineExecution.awaitCompletion()
 
         checkAnswer(
           spark.sql(s"SELECT * FROM $datasetFullyQualifiedName ORDER BY wStart, wEnd, id"),
