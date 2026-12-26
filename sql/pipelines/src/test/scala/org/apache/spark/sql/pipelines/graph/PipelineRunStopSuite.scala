@@ -16,17 +16,22 @@
  */
 package org.apache.spark.sql.pipelines.graph
 
-import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicReference
+import java.nio.channels.ClosedByInterruptException
+import java.nio.file.Files
+import java.util.concurrent.{CountDownLatch, TimeoutException, TimeUnit}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import scala.concurrent.duration.Duration
 import scala.util.Try
 
+import org.apache.hadoop.fs.RawLocalFileSystem
+
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.pipelines.common.RunState
-import org.apache.spark.sql.pipelines.logging.{PipelineEvent, RunProgress}
+import org.apache.spark.sql.pipelines.common.{FlowStatus, RunState}
+import org.apache.spark.sql.pipelines.logging.{FlowProgress, FlowProgressEventLogger, PipelineEvent,
+  RunProgress, StreamListener}
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.streaming.Trigger
 import org.apache.spark.sql.test.SharedSparkSession
@@ -42,6 +47,27 @@ object PipelineRunStopSuite {
 
   /** Counted down by the UDF when it reaches the gate, so a test knows the run is executing. */
   @volatile var entered: CountDownLatch = new CountDownLatch(1)
+
+  /** When set, the next checkpoint directory a run creates is held until its latch is released. */
+  @volatile var holdCheckpointMkdirs: Option[(CountDownLatch, CountDownLatch)] = None
+
+  def onMkdirs(path: String): Unit = {
+    if (path.contains("_checkpoints")) {
+      holdCheckpointMkdirs.foreach { case (checkpointEntered, release) =>
+        holdCheckpointMkdirs = None
+        checkpointEntered.countDown()
+        release.await(60, TimeUnit.SECONDS)
+      }
+    }
+  }
+}
+
+/** A local file system whose checkpoint directories a test can hold. */
+class HoldingLocalFileSystem extends RawLocalFileSystem {
+  override def mkdirs(f: org.apache.hadoop.fs.Path): Boolean = {
+    PipelineRunStopSuite.onMkdirs(f.toString)
+    super.mkdirs(f)
+  }
 }
 
 class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
@@ -84,7 +110,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     input
   }
 
-  /** Runs `body` on a new thread. Returns the thread and the exception `body` threw, if any. */
+  /** Resolves and materializes the pipeline's graph, as a run does before it starts the graph. */
+  private def initializeGraph(updateContext: TestPipelineUpdateContext): DataflowGraph = {
+    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+    val resolvedGraph =
+      updateContext.unresolvedGraph.resolve(caseSensitive).validate(caseSensitive)
+    DatasetManager.materializeDatasets(resolvedGraph, updateContext)
+  }
+
   /**
    * Waits until the thread is in a timed wait, such as the join a stop makes on the control thread.
    * The callback waits on this rather than on a sleep, so the stop is known to be in progress.
@@ -106,6 +139,20 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  /**
+   * Waits up to `millis` for the condition, without failing. Used only to give a run that returns
+   * too early the time to do so, where the code under test never lets the condition hold.
+   */
+  private def awaitConditionFor(millis: Long)(condition: => Boolean): Unit = {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis)
+    while (!condition && System.nanoTime() < deadline) Thread.sleep(10)
+  }
+
+  private def runStates(updateContext: TestPipelineUpdateContext): Seq[RunState] = {
+    updateContext.eventBuffer.getEvents.map(_.details).collect { case RunProgress(state) => state }
+  }
+
+  /** Runs `body` on a new thread. Returns the thread and the exception `body` threw, if any. */
   private def runInThread(body: => Unit): (Thread, AtomicReference[Throwable]) = {
     val error = new AtomicReference[Throwable]()
     val thread = new Thread(() => {
@@ -116,41 +163,147 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     (thread, error)
   }
 
-  test("a stop that interrupts a flow during its startup reports a failure") {
+  test("a stop during a flow's startup stops the flow once its startup returns") {
     resetGate()
     val input = newStreamingInput()
-    val pipelineDef = streamingPipeline(input, "blocked_stream")
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    val resolvedGraph =
-      updateContext.unresolvedGraph.resolve(caseSensitive).validate(caseSensitive)
-    val initializedGraph = DatasetManager.materializeDatasets(resolvedGraph, updateContext)
-
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot)
     val startupEntered = new CountDownLatch(1)
+    val releaseStartup = new CountDownLatch(1)
+    @volatile var startupInterrupted = false
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
     val graphExecution = new TriggeredGraphExecution(
-      initializedGraph,
+      initializeGraph(updateContext),
       updateContext,
       onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
       override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
         startupEntered.countDown()
-        // Held until a stop interrupts the control thread.
-        Thread.sleep(60 * 1000)
+        // Held until the stop is waiting for the run, so the stop arrives during the startup.
+        try releaseStartup.await(60, TimeUnit.SECONDS)
+        catch { case _: InterruptedException => startupInterrupted = true }
         super.planAndStartFlow(flow)
       }
     }
-    graphExecution.start()
-    assert(startupEntered.await(60, TimeUnit.SECONDS), "The flow's startup was never entered.")
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "30000") {
+      graphExecution.start()
+      assert(startupEntered.await(60, TimeUnit.SECONDS), "The flow's startup was never entered.")
 
-    val (stopper, stopError) = runInThread(graphExecution.stop())
-    stopper.join(60 * 1000)
+      val (stopper, stopError) = runInThread(graphExecution.stop())
+      awaitTimedWaiting(stopper)
+      releaseStartup.countDown()
+      stopper.join(60 * 1000)
 
-    assert(!stopper.isAlive, "stop() did not return.")
-    assert(stopError.get() == null, s"stop() failed: ${stopError.get()}")
+      assert(!stopper.isAlive, "stop() did not return.")
+      assert(stopError.get() == null, s"stop() failed: ${stopError.get()}")
+      assert(!startupInterrupted, "The stop interrupted the flow's startup.")
+      assert(
+        terminalReasons.map(_.terminalState) == Seq(RunState.CANCELED),
+        s"The run reported $terminalReasons instead of a cancellation."
+      )
+      assert(
+        spark.streams.active.isEmpty,
+        s"The stream that started during the stop is active: ${spark.streams.active.toSeq}"
+      )
+    }
+  }
+
+  test("a stop from a callback on the control thread only requests the stop") {
+    resetGate()
+    val blockedInput = newStreamingInput()
+    val otherInput = newStreamingInput()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "blocked_stream",
+        query = Option(dfFlowFunc(blockedInput.toDF().filter(blockingUdf(col("value")))))
+      )
+      registerTable("other_stream", query = Option(dfFlowFunc(otherInput.toDF())))
+    }
+    @volatile var stopFromCallback: Option[Try[Unit]] = None
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        // The control thread reports a flow's start while it starts the flow. Both flows are ready
+        // together, so without the stop the other flow would start right after this one.
+        if (event.details == FlowProgress(FlowStatus.STARTING) && stopFromCallback.isEmpty) {
+          stopFromCallback = Some(Try(pipelineExecution.stopPipeline()))
+        }
+      }
+    }
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "30000") {
+      updateContext.pipelineExecution.startPipeline()
+      updateContext.pipelineExecution.awaitCompletion()
+    }
+
+    assert(stopFromCallback.exists(_.isSuccess), s"The stop from the callback: $stopFromCallback")
+    val started = updateContext.eventBuffer.getEvents
+      .filter(_.details == FlowProgress(FlowStatus.STARTING))
+      .map(_.origin.flowName)
+    assert(started.size == 1, s"Flows started after the stop was requested: $started")
+    val states = runStates(updateContext)
+    assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
     assert(
-      terminalReasons == Seq(InterruptedRunFailure()),
-      s"The run reported $terminalReasons instead of a failure."
+      spark.streams.active.isEmpty,
+      s"Streams are active after the run: ${spark.streams.active.map(_.name).toSeq}"
     )
+  }
+
+  test("a stop from a flow's planning event starts no flow") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView("planned_a", query = dfFlowFunc(spark.range(3).toDF("id")))
+      registerMaterializedView("planned_b", query = dfFlowFunc(spark.range(3).toDF("id")))
+    }
+    @volatile var stopFromCallback: Option[Try[Unit]] = None
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        // The control thread reports a batch flow's planning just before it starts the flow.
+        if (event.details == FlowProgress(FlowStatus.PLANNING) && stopFromCallback.isEmpty) {
+          stopFromCallback = Some(Try(pipelineExecution.stopPipeline()))
+        }
+      }
+    }
+    updateContext.pipelineExecution.startPipeline()
+    updateContext.pipelineExecution.awaitCompletion()
+
+    assert(stopFromCallback.exists(_.isSuccess), s"The stop from the callback: $stopFromCallback")
+    val started = updateContext.eventBuffer.getEvents
+      .filter(_.details == FlowProgress(FlowStatus.STARTING))
+      .map(_.origin.flowName)
+    assert(started.isEmpty, s"Flows started after the stop was requested: $started")
+    val states = runStates(updateContext)
+    assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
+  }
+
+  test("a callback that stops the run and then fails leaves the run canceled") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView("planned_mv", query = dfFlowFunc(spark.range(3).toDF("id")))
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        // The exception escapes the scheduling loop after the stop was requested.
+        if (event.details == FlowProgress(FlowStatus.PLANNING)) {
+          pipelineExecution.stopPipeline()
+          throw new IllegalStateException("The planning callback failed.")
+        }
+      }
+    }
+    updateContext.pipelineExecution.startPipeline()
+    updateContext.pipelineExecution.awaitCompletion()
+
+    val states = runStates(updateContext)
+    assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
   }
 
   test("an interrupt after every flow has completed reports completion once") {
@@ -182,6 +335,120 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         }
       }
     }
+    graphExecution.start()
+    graphExecution.awaitCompletion()
+
+    assert(
+      terminalReasons == Seq(RunCompletion()),
+      s"The run reported $terminalReasons instead of exactly one completion."
+    )
+  }
+
+  test("an interrupt of the control thread stops the run's flows before it reports") {
+    resetGate()
+    val input = newStreamingInput()
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot)
+    @volatile var controlThread: Thread = null
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    @volatile var streamsActiveAtReport = true
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => {
+        streamsActiveAtReport = spark.streams.active.nonEmpty
+        terminalReasons = terminalReasons :+ reason
+      }) {
+      override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+        controlThread = Thread.currentThread()
+        super.planAndStartFlow(flow)
+      }
+    }
+    graphExecution.start()
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+
+    controlThread.interrupt()
+    graphExecution.awaitCompletion()
+
+    assert(
+      terminalReasons == Seq(UnexpectedRunFailure()),
+      s"The run reported $terminalReasons instead of exactly one failure."
+    )
+    assert(!streamsActiveAtReport, "The run reported while its stream was active.")
+  }
+
+  test("an interrupt of the control thread during a stop does not cut the flows' stops short") {
+    resetGate()
+    val input = newStreamingInput()
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "slow_stream").toDataflowGraph,
+      storageRoot)
+    val stopEntered = new CountDownLatch(1)
+    val releaseStop = new CountDownLatch(1)
+    @volatile var controlThread: Thread = null
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    @volatile var streamsActiveAtReport = true
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => {
+        streamsActiveAtReport = spark.streams.active.nonEmpty
+        terminalReasons = terminalReasons :+ reason
+      }) {
+      override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+        controlThread = Thread.currentThread()
+        super.planAndStartFlow(flow)
+      }
+      override def stopFlow(pf: FlowExecution): Unit = {
+        stopEntered.countDown()
+        // Held until the control thread, which waits for this stop, has been interrupted.
+        var released = false
+        while (!released) {
+          try released = releaseStop.await(60, TimeUnit.SECONDS)
+          catch { case _: InterruptedException => }
+        }
+        super.stopFlow(pf)
+      }
+    }
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "30000") {
+      graphExecution.start()
+      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+      val (stopper, stopError) = runInThread(graphExecution.stop())
+      try {
+        assert(stopEntered.await(60, TimeUnit.SECONDS), "The flow's stop was never entered.")
+        awaitCondition("The control thread never waited for the flow's stop.") {
+          controlThread.getState == Thread.State.WAITING
+        }
+        controlThread.interrupt()
+        // Gives a control thread that the interrupt ends the time to report.
+        awaitConditionFor(1000)(!controlThread.isAlive)
+      } finally {
+        releaseStop.countDown()
+        stopper.join(60 * 1000)
+      }
+      assert(stopError.get() == null, s"The stop failed: ${stopError.get()}")
+      assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+      assert(!streamsActiveAtReport, "The run reported while its stream was active.")
+      assert(spark.streams.active.isEmpty, s"Streams are active: ${spark.streams.active.toSeq}")
+    }
+  }
+
+  test("a terminal callback that throws is not called again") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView("finished_mv", query = dfFlowFunc(spark.range(3).toDF("id")))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => {
+        terminalReasons = terminalReasons :+ reason
+        throw new IllegalStateException("The callback failed after it recorded the outcome.")
+      })
     graphExecution.start()
     graphExecution.awaitCompletion()
 
@@ -233,45 +500,33 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     )
   }
 
-  test("a stop during the startup failure report does not interrupt the report") {
+  test("a second stop waits for the report of the run that the first stop stopped") {
     resetGate()
     val input = newStreamingInput()
-    val pipelineDef = streamingPipeline(input, "blocked_stream")
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    val resolvedGraph =
-      updateContext.unresolvedGraph.resolve(caseSensitive).validate(caseSensitive)
-    val initializedGraph = DatasetManager.materializeDatasets(resolvedGraph, updateContext)
-
-    val startupEntered = new CountDownLatch(1)
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot)
     val reportEntered = new CountDownLatch(1)
-    @volatile var secondStopperThread: Thread = null
+    @volatile var secondStopper: Thread = null
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
     val graphExecution = new TriggeredGraphExecution(
-      initializedGraph,
+      initializeGraph(updateContext),
       updateContext,
       onCompletion = reason => {
         reportEntered.countDown()
-        // Waits until the second stop is joining the control thread, then publishes the report.
-        awaitTimedWaiting(secondStopperThread)
-        Thread.sleep(200)
+        // Holds the report until the second stop is waiting for the run.
+        awaitTimedWaiting(secondStopper)
         terminalReasons = terminalReasons :+ reason
-      }) {
-      override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
-        startupEntered.countDown()
-        // Held until the first stop interrupts the control thread.
-        Thread.sleep(60 * 1000)
-        super.planAndStartFlow(flow)
-      }
-    }
+      })
     graphExecution.start()
-    assert(startupEntered.await(60, TimeUnit.SECONDS), "The flow's startup was never entered.")
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
 
     val (firstStopper, firstError) = runInThread(graphExecution.stop())
-    assert(reportEntered.await(60, TimeUnit.SECONDS), "The failure report was never entered.")
+    assert(reportEntered.await(60, TimeUnit.SECONDS), "The stopped run never reported.")
 
-    val (secondStopper, secondError) = runInThread(graphExecution.stop())
-    secondStopperThread = secondStopper
+    val (secondStopperThread, secondError) = runInThread(graphExecution.stop())
+    secondStopper = secondStopperThread
     firstStopper.join(60 * 1000)
     secondStopper.join(60 * 1000)
 
@@ -279,8 +534,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(firstError.get() == null, s"stop() failed: ${firstError.get()}")
     assert(secondError.get() == null, s"stop() failed: ${secondError.get()}")
     assert(
-      terminalReasons == Seq(InterruptedRunFailure()),
-      s"The run reported $terminalReasons instead of exactly one failure."
+      terminalReasons.map(_.terminalState) == Seq(RunState.CANCELED),
+      s"The run reported $terminalReasons instead of exactly one cancellation."
     )
   }
 
@@ -295,9 +550,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       storageRoot) {
       override val eventCallback: PipelineEvent => Unit = { event =>
         eventBuffer.addEvent(event)
-        // The terminal event calls executionStarted, which takes the execution monitor.
+        // The terminal event reads the run's graph, which must not wait for the run.
         event.details match {
-          case RunProgress(state) if state == RunState.FAILED =>
+          case RunProgress(state) if state == RunState.CANCELED =>
             startedFromCallback = Some(pipelineExecution.executionStarted)
           case _ =>
         }
@@ -375,6 +630,339 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(result == ExecutionResult.STOPPED, s"The flow that did not write ended as $result.")
   }
 
+  test("a stop whose flow cannot be stopped reports FailureStoppingFlow") {
+    resetGate()
+    val input = newStreamingInput()
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+      override def stopFlow(pf: FlowExecution): Unit = {
+        throw new IllegalStateException("The flow cannot be stopped.")
+      }
+    }
+    graphExecution.start()
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+
+    val thrown = intercept[RunTerminationException](graphExecution.stop())
+
+    val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier("blocked_stream")))
+    assert(thrown.reason == expected, s"The stop threw ${thrown.reason}.")
+    assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
+    assert(
+      graphExecution.getRunTerminationReason == expected,
+      s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
+    // A stop once the run has ended, as when its session is closed later, does not fail.
+    graphExecution.stop()
+  }
+
+  test("a flow that finishes while the run is stopped leaves the run canceled") {
+    resetGate()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "late_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
+      )
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    @volatile var resultBeforeStop: Option[ExecutionResult] = None
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+      override def stopFlow(pf: FlowExecution): Unit = {
+        // The flow finishes on its own after the stop was requested, before its own stop.
+        releaseGate()
+        resultBeforeStop =
+          Option(ThreadUtils.awaitResult(pf.getFuture, Duration(60, TimeUnit.SECONDS)))
+        super.stopFlow(pf)
+      }
+    }
+    graphExecution.start()
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The write never started.")
+    graphExecution.stop()
+    assert(
+      resultBeforeStop.contains(ExecutionResult.FINISHED),
+      s"Before its stop, the flow ended as $resultBeforeStop.")
+    assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+  }
+
+  test("a stop skips a flow that is waiting to be retried") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView("retried_mv", query = dfFlowFunc(spark.range(3).toDF("id")))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val startupFailed = new CountDownLatch(1)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    // The flow has a retry left, but its back-off outlasts the test.
+    withSQLConf(
+        SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "1",
+        SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "3600",
+        SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "3600") {
+      val graphExecution = new TriggeredGraphExecution(
+        initializeGraph(updateContext),
+        updateContext,
+        onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+        override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+          startupFailed.countDown()
+          throw new IllegalStateException("The flow failed to start.")
+        }
+      }
+      graphExecution.start()
+      assert(startupFailed.await(60, TimeUnit.SECONDS), "The flow never started.")
+      graphExecution.stop()
+    }
+    val skipMessages = updateContext.eventBuffer.getEvents
+      .filter(_.details == FlowProgress(FlowStatus.SKIPPED))
+      .map(_.message)
+    assert(
+      skipMessages.size == 1 && skipMessages.head.endsWith("SKIPPED because the run was stopped."),
+      s"The stop's skip events were $skipMessages.")
+    assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+  }
+
+  test("a stop that times out leaves the flows and the report to the control thread") {
+    // The control thread hangs in the second stream's startup, past the stop's timeout.
+    resetGate()
+    val input = newStreamingInput()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      Seq("first_stream", "second_stream").foreach { name =>
+        registerTable(
+          name,
+          query = Option(dfFlowFunc(input.toDF().filter(blockingUdf(col("value")))))
+        )
+      }
+    }
+    val updateContext =
+      TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val startupEntered = new CountDownLatch(1)
+    val releaseStartup = new CountDownLatch(1)
+    val startups = new AtomicInteger()
+    @volatile var heldFlowName: String = null
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+      override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+        if (startups.incrementAndGet() == 2) {
+          heldFlowName = flow.displayName
+          startupEntered.countDown()
+          releaseStartup.await(60, TimeUnit.SECONDS)
+        }
+        super.planAndStartFlow(flow)
+      }
+    }
+    def flowStatuses: Seq[FlowStatus] = updateContext.eventBuffer.getEvents
+      .filter(_.origin.flowName.contains(heldFlowName))
+      .map(_.details)
+      .collect { case FlowProgress(status) => status }
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "2000") {
+      graphExecution.start()
+      val (waiter, _) = runInThread(graphExecution.awaitCompletion())
+      try {
+        assert(startupEntered.await(60, TimeUnit.SECONDS), "The second startup was never entered.")
+        assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "No stream ran.")
+        intercept[TimeoutException](graphExecution.stop())
+        assert(terminalReasons.isEmpty, s"The stop reported $terminalReasons.")
+        assert(spark.streams.active.size == 1, "The stop stopped the running stream.")
+        assert(!flowStatuses.contains(FlowStatus.SKIPPED), "The stop skipped the held flow.")
+      } finally {
+        releaseStartup.countDown()
+        waiter.join(60 * 1000)
+      }
+      assert(!waiter.isAlive, "The control thread did not exit once released.")
+      assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+      assert(
+        flowStatuses.contains(FlowStatus.STOPPED) && !flowStatuses.contains(FlowStatus.SKIPPED),
+        s"The flow whose startup was held had $flowStatuses.")
+      assert(spark.streams.active.isEmpty, s"Streams are active: ${spark.streams.active.toSeq}")
+    }
+  }
+
+  test("a flow whose STOPPED event is interrupted is reported as failing to stop") {
+    resetGate()
+    val input = newStreamingInput()
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "interrupted_stream").toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.STOPPED)) {
+          throw new InterruptedException("The STOPPED event was interrupted.")
+        }
+      }
+    }
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "30000") {
+      updateContext.pipelineExecution.startPipeline()
+      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+      val thrown =
+        intercept[RunTerminationException](updateContext.pipelineExecution.stopPipeline())
+
+      val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier("interrupted_stream")))
+      assert(thrown.reason == expected, s"The stop threw ${thrown.reason}.")
+      val states = runStates(updateContext)
+      assert(states == Seq(RunState.FAILED), s"The run reported $states.")
+      assert(spark.streams.active.isEmpty, s"Streams are active: ${spark.streams.active.toSeq}")
+    }
+  }
+
+  test("a stop from a flow's STOPPED event only requests the stop") {
+    resetGate()
+    val input = newStreamingInput()
+    @volatile var callbackThread: Thread = null
+    val callbackStopReturned = new CountDownLatch(1)
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "stopped_stream").toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        // The control thread waits for the flow's stop, which records this event.
+        if (event.details == FlowProgress(FlowStatus.STOPPED)) {
+          callbackThread = Thread.currentThread()
+          pipelineExecution.stopPipeline()
+          callbackStopReturned.countDown()
+        }
+      }
+      // One logger for the run, as outside tests, so that its callbacks hold its monitor.
+      override val flowProgressEventLogger: FlowProgressEventLogger =
+        new FlowProgressEventLogger(eventCallback)
+    }
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "2000") {
+      updateContext.pipelineExecution.startPipeline()
+      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+      val (stopper, stopError) = runInThread(updateContext.pipelineExecution.stopPipeline())
+      try {
+        assert(
+          callbackStopReturned.await(30, TimeUnit.SECONDS),
+          "The stop from the STOPPED event did not return.")
+        stopper.join(30 * 1000)
+        assert(!stopper.isAlive, "The stop did not return.")
+      } finally {
+        // A stop from the event that waits for the wind-down never returns. Interrupting it lets
+        // the run end.
+        if (callbackStopReturned.getCount > 0) Option(callbackThread).foreach(_.interrupt())
+        stopper.join(60 * 1000)
+      }
+      assert(stopError.get() == null, s"The stop failed: ${stopError.get()}")
+      val states = runStates(updateContext)
+      assert(states == Seq(RunState.CANCELED), s"The run had $states.")
+    }
+  }
+
+  test("a stop from an event callback that holds the run's event logger only requests the stop") {
+    resetGate()
+    val input = newStreamingInput()
+    val quickInput = newStreamingInput()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "blocked_stream",
+        query = Option(dfFlowFunc(input.toDF().filter(blockingUdf(col("value"))))))
+      registerTable("quick_stream", query = Option(dfFlowFunc(quickInput.toDF())))
+    }
+    @volatile var callbackThread: Thread = null
+    val callbackStopReturned = new CountDownLatch(1)
+    val callbackStopError = new AtomicReference[Throwable]()
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        // The stream listener records the quick stream's completion while it holds the event
+        // logger, which the wind-down needs to record its own events.
+        if (event.details == FlowProgress(FlowStatus.COMPLETED) &&
+            event.origin.flowName.exists(_.endsWith("quick_stream"))) {
+          callbackThread = Thread.currentThread()
+          try pipelineExecution.stopPipeline()
+          catch { case e: Throwable => callbackStopError.set(e) }
+          callbackStopReturned.countDown()
+        }
+      }
+      // One logger for the run, as outside tests, so that its callbacks hold its monitor.
+      override val flowProgressEventLogger: FlowProgressEventLogger =
+        new FlowProgressEventLogger(eventCallback)
+    }
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "2000") {
+      updateContext.pipelineExecution.startPipeline()
+      val (waiter, _) = runInThread(updateContext.pipelineExecution.awaitCompletion())
+      try {
+        assert(
+          callbackStopReturned.await(30, TimeUnit.SECONDS),
+          "The stop from the completion event did not return.")
+        waiter.join(60 * 1000)
+        assert(!waiter.isAlive, "The run did not end.")
+      } finally {
+        // A stop from the event that waits for the wind-down does not return. Interrupting it
+        // lets the run end.
+        if (callbackStopReturned.getCount > 0) Option(callbackThread).foreach(_.interrupt())
+        waiter.join(60 * 1000)
+      }
+      assert(callbackStopError.get() == null, s"The stop failed: ${callbackStopError.get()}")
+      val states = runStates(updateContext)
+      assert(states == Seq(RunState.CANCELED), s"The run had $states.")
+      assert(spark.streams.active.isEmpty, s"Streams are active: ${spark.streams.active.toSeq}")
+    }
+  }
+
+  test("a skip event that fails during a stop does not change the run's outcome") {
+    Seq[(String, String, () => Unit)](
+      ("failed", "fails", () => throw new IllegalStateException("The skip event failed.")),
+      ("interrupted", "is interrupted",
+        () => throw new InterruptedException("The skip event was interrupted.")),
+      ("restored", "restores an interrupt", () => Thread.currentThread().interrupt())
+    ).foreach { case (kind, skipEventOutcome, skipEventFailure) =>
+      resetGate()
+      val input = newStreamingInput()
+      val pipelineDef = new TestGraphRegistrationContext(spark) {
+        registerTable(
+          s"${kind}_stream",
+          query = Option(dfFlowFunc(input.toDF().filter(blockingUdf(col("value")))))
+        )
+        registerMaterializedView(s"${kind}_mv", query = readFlowFunc(s"${kind}_stream"))
+      }
+      val updateContext = new TestPipelineUpdateContext(
+        spark,
+        pipelineDef.toDataflowGraph,
+        storageRoot) {
+        override val eventCallback: PipelineEvent => Unit = { event =>
+          eventBuffer.addEvent(event)
+          // The stop skips the queued downstream flow.
+          if (event.details == FlowProgress(FlowStatus.SKIPPED)) skipEventFailure()
+        }
+      }
+      updateContext.pipelineExecution.startPipeline()
+      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+
+      updateContext.pipelineExecution.stopPipeline()
+
+      assert(
+        spark.streams.active.isEmpty,
+        s"When the skip event $skipEventOutcome, streams are active: " +
+          spark.streams.active.map(_.name).toSeq
+      )
+      val states = runStates(updateContext)
+      assert(
+        states == Seq(RunState.CANCELED),
+        s"When the skip event $skipEventOutcome, the run had $states.")
+      val skipMessages = updateContext.eventBuffer.getEvents
+        .filter(_.details == FlowProgress(FlowStatus.SKIPPED))
+        .map(_.message)
+      assert(
+        skipMessages.size == 1 &&
+          skipMessages.head.endsWith("SKIPPED because the run was stopped."),
+        s"The stop's skip events were $skipMessages.")
+    }
+  }
+
   test("stopPipeline returns while a run is executing") {
     resetGate()
     val input = newStreamingInput()
@@ -402,15 +990,774 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       runner.join(60 * 1000)
       assert(!runner.isAlive, "runPipeline did not return after the stop.")
       assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
-      // The stopped run reports one terminal event, and it is a failure, not a completion.
-      val runStates = updateContext.eventBuffer.getEvents.map(_.details).collect {
-        case RunProgress(state) => state
-      }
-      assert(runStates == Seq(RunState.FAILED), s"The run reported $runStates.")
+      // The stopped run reports one terminal event, and it is a cancellation, not a completion.
+      val states = runStates(updateContext)
+      assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
     } finally {
       releaseGate()
       runner.join(60 * 1000)
       if (stopper != null) stopper.join(60 * 1000)
     }
   }
+
+  test("runPipeline returns after a stop once the flows have stopped and the run is CANCELED") {
+    resetGate()
+    val input = newStreamingInput()
+    @volatile var runner: Thread = null
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        // Holds the flow's stop event until runPipeline has returned or is waiting for the run, so
+        // that a runPipeline that returns before its flows stop is seen to do so.
+        if (event.details == FlowProgress(FlowStatus.STOPPED)) {
+          awaitCondition("runPipeline neither returned nor waited for the run.") {
+            val state = runner.getState
+            state == Thread.State.TERMINATED || state == Thread.State.WAITING
+          }
+        }
+        eventBuffer.addEvent(event)
+      }
+    }
+    @volatile var eventsAtReturn: Seq[PipelineEvent] = Nil
+    @volatile var streamsActiveAtReturn = true
+    val (runnerThread, runError) = runInThread {
+      updateContext.pipelineExecution.runPipeline()
+      eventsAtReturn = updateContext.eventBuffer.getEvents
+      streamsActiveAtReturn = spark.streams.active.nonEmpty
+    }
+    runner = runnerThread
+    try {
+      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+      updateContext.pipelineExecution.stopPipeline()
+      runner.join(60 * 1000)
+
+      assert(!runner.isAlive, "runPipeline did not return after the stop.")
+      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+      val stopped = eventsAtReturn.indexWhere(_.details == FlowProgress(FlowStatus.STOPPED))
+      val canceled = eventsAtReturn.indexWhere(_.details == RunProgress(RunState.CANCELED))
+      assert(stopped >= 0, "runPipeline returned before the flow's stop was reported.")
+      assert(canceled > stopped, "The CANCELED run event did not follow the flow's stop.")
+      assert(!streamsActiveAtReturn, "runPipeline returned while the stream was active.")
+    } finally {
+      releaseGate()
+      runner.join(60 * 1000)
+    }
+  }
+
+  test("an exception the CANCELED callback throws reaches runPipeline's caller, not the stop") {
+    Seq(
+      "failed" -> new RuntimeException("The run was canceled."),
+      "interrupted" -> new InterruptedException("The CANCELED callback was interrupted.")
+    ).foreach { case (kind, canceledError) =>
+      resetGate()
+      val input = newStreamingInput()
+      val updateContext = new TestPipelineUpdateContext(
+        spark,
+        streamingPipeline(input, s"${kind}_stream").toDataflowGraph,
+        storageRoot) {
+        override val eventCallback: PipelineEvent => Unit = { event =>
+          eventBuffer.addEvent(event)
+          // Like the Spark Connect handler, which ends the run's request with an error on
+          // CANCELED.
+          if (event.details == RunProgress(RunState.CANCELED)) throw canceledError
+        }
+      }
+      val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+      try {
+        assert(
+          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+          "The stream never started.")
+        updateContext.pipelineExecution.stopPipeline()
+        runner.join(60 * 1000)
+
+        assert(!runner.isAlive, "runPipeline did not return after the stop.")
+        assert(runError.get() eq canceledError, s"runPipeline ended with ${runError.get()}.")
+        val states = runStates(updateContext)
+        assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
+      } finally {
+        releaseGate()
+        runner.join(60 * 1000)
+      }
+    }
+  }
+
+  test("interrupting runPipeline stops the run and reports CANCELED to its caller") {
+    resetGate()
+    val input = newStreamingInput()
+    val canceledError = new RuntimeException("The run was canceled.")
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == RunProgress(RunState.CANCELED)) throw canceledError
+      }
+    }
+    @volatile var streamsActiveAtReturn = true
+    val (runner, runError) = runInThread {
+      try updateContext.pipelineExecution.runPipeline()
+      finally streamsActiveAtReturn = spark.streams.active.nonEmpty
+    }
+    try {
+      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+      // Spark Connect interrupts the thread of an operation to cancel it.
+      runner.interrupt()
+      runner.join(60 * 1000)
+
+      assert(!runner.isAlive, "runPipeline did not return after it was interrupted.")
+      assert(runError.get() eq canceledError, s"runPipeline ended with ${runError.get()}.")
+      val states = runStates(updateContext)
+      assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
+      assert(!streamsActiveAtReturn, "runPipeline returned while the stream was active.")
+    } finally {
+      releaseGate()
+      runner.join(60 * 1000)
+    }
+  }
+
+  test("a second runPipeline call on the same execution fails at once and reports nothing") {
+    resetGate()
+    val input = newStreamingInput()
+    val sourceTable = fullyQualifiedIdentifier("stop_source").unquotedString
+    spark.range(3).write.saveAsTable(sourceTable)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "blocked_stream",
+        query = Option(dfFlowFunc(input.toDF().filter(blockingUdf(col("value")))))
+      )
+      registerMaterializedView("from_source", query = readFlowFunc(sourceTable))
+    }
+    val canceledError = new RuntimeException("The run was canceled.")
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == RunProgress(RunState.CANCELED)) throw canceledError
+      }
+    }
+    val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+    try {
+      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+      updateContext.pipelineExecution.stopPipeline()
+      runner.join(60 * 1000)
+      assert(runError.get() eq canceledError, s"The first run ended with ${runError.get()}.")
+    } finally {
+      releaseGate()
+      runner.join(60 * 1000)
+    }
+
+    // A run is single use, so a second run fails before it touches the graph or reports.
+    intercept[IllegalStateException](updateContext.pipelineExecution.runPipeline())
+
+    val states = runStates(updateContext)
+    assert(states == Seq(RunState.CANCELED), s"The runs reported $states.")
+  }
+
+  /**
+   * A flow whose plan is built only when resolution reaches it, so that a test can hold setup at
+   * that point. Setup has not changed any table or checkpoint by then.
+   */
+  private def heldFlowFunc(hold: () => Unit, input: MemoryStream[Long]): FlowFunction = {
+    FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+      hold()
+      input.toDF().filter(blockingUdf(col("value"))).logicalPlan
+    }
+  }
+
+  private def flowStatuses(updateContext: TestPipelineUpdateContext): Seq[FlowStatus] = {
+    updateContext.eventBuffer.getEvents.map(_.details).collect {
+      case FlowProgress(status) => status
+    }
+  }
+
+  test("a stop before the run starts ends it as CANCELED before any flow starts") {
+    resetGate()
+    val input = newStreamingInput()
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot)
+
+    updateContext.pipelineExecution.stopPipeline()
+    updateContext.pipelineExecution.runPipeline()
+
+    assert(runStates(updateContext) == Seq(RunState.CANCELED))
+    assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
+    assert(spark.streams.active.isEmpty, "A stream started.")
+    assert(PipelineRunStopSuite.entered.getCount == 1L, "A flow's UDF ran.")
+  }
+
+  test("a stop during setup waits for setup to reach a safe point, then ends the run as CANCELED") {
+    resetGate()
+    val input = newStreamingInput()
+    val setupEntered = new CountDownLatch(1)
+    val releaseSetup = new CountDownLatch(1)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "blocked_stream",
+        query = Option(heldFlowFunc(
+          () => {
+            setupEntered.countDown()
+            releaseSetup.await(60, TimeUnit.SECONDS)
+            ()
+          },
+          input)))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+    try {
+      assert(setupEntered.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
+      val (stopper, stopError) = runInThread(updateContext.pipelineExecution.stopPipeline())
+      awaitTimedWaiting(stopper)
+
+      releaseSetup.countDown()
+      stopper.join(60 * 1000)
+      runner.join(60 * 1000)
+      assert(!stopper.isAlive && !runner.isAlive, "The stop or the run did not return.")
+      assert(stopError.get() == null, s"stopPipeline failed: ${stopError.get()}")
+      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+      assert(runStates(updateContext) == Seq(RunState.CANCELED))
+      assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
+      assert(spark.streams.active.isEmpty, "A stream started.")
+      assert(PipelineRunStopSuite.entered.getCount == 1L, "A flow's UDF ran.")
+    } finally {
+      releaseSetup.countDown()
+      releaseGate()
+      runner.join(60 * 1000)
+    }
+  }
+
+  test("a stop after the graph is published waits for the run, which starts no flow") {
+    resetGate()
+    val input = newStreamingInput()
+    val startEntered = new CountDownLatch(1)
+    val releaseStart = new CountDownLatch(1)
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot) {
+      override lazy val flowProgressEventLogger: FlowProgressEventLogger =
+        new FlowProgressEventLogger(eventCallback = eventCallback) {
+          // Held once, in start(), after the graph is published and before its control thread runs.
+          override def recordQueued(flow: ResolvedFlow): Unit = {
+            if (startEntered.getCount > 0) {
+              startEntered.countDown()
+              releaseStart.await(60, TimeUnit.SECONDS)
+            }
+            super.recordQueued(flow)
+          }
+        }
+    }
+    val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+    try {
+      assert(startEntered.await(60, TimeUnit.SECONDS), "The run never reached start().")
+      val (stopper, stopError) = runInThread(updateContext.pipelineExecution.stopPipeline())
+      awaitTimedWaiting(stopper)
+
+      releaseStart.countDown()
+      stopper.join(60 * 1000)
+      runner.join(60 * 1000)
+      assert(!stopper.isAlive && !runner.isAlive, "The stop or the run did not return.")
+      assert(stopError.get() == null, s"stopPipeline failed: ${stopError.get()}")
+      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+      assert(runStates(updateContext) == Seq(RunState.CANCELED))
+      val started = flowStatuses(updateContext).filter { status =>
+        status == FlowStatus.STARTING || status == FlowStatus.RUNNING
+      }
+      assert(started.isEmpty, s"A flow started: $started")
+      assert(spark.streams.active.isEmpty, "A stream started.")
+      assert(PipelineRunStopSuite.entered.getCount == 1L, "A flow's UDF ran.")
+    } finally {
+      releaseStart.countDown()
+      releaseGate()
+      runner.join(60 * 1000)
+    }
+  }
+
+  test("a stop after the run is done leaves its outcome unchanged") {
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      new TestGraphRegistrationContext(spark) {
+        registerMaterializedView("from_range", query = dfFlowFunc(spark.range(3).toDF()))
+      }.toDataflowGraph,
+      storageRoot)
+    updateContext.pipelineExecution.runPipeline()
+
+    updateContext.pipelineExecution.stopPipeline()
+
+    assert(runStates(updateContext) == Seq(RunState.COMPLETED))
+  }
+
+  test("a session close's stops reach a run in setup and a running run, and wait for both") {
+    // Same sequence as SessionHolder.removeAllPipelineExecutions: every run is asked to stop before
+    // any stop waits. The session holder itself is not exercised here.
+    resetGate()
+    val input = newStreamingInput()
+    val setupEntered = new CountDownLatch(1)
+    val releaseSetup = new CountDownLatch(1)
+    val setupPipeline = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "setup_stream",
+        query = Option(heldFlowFunc(
+          () => {
+            setupEntered.countDown()
+            releaseSetup.await(60, TimeUnit.SECONDS)
+            ()
+          },
+          input)))
+    }
+    val setupContext = TestPipelineUpdateContext(spark, setupPipeline.toDataflowGraph, storageRoot)
+    val runningContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(newStreamingInput(), "running_stream").toDataflowGraph,
+      storageRoot)
+    val (setupRunner, setupRunError) = runInThread(setupContext.pipelineExecution.runPipeline())
+    val (runningRunner, runningRunError) =
+      runInThread(runningContext.pipelineExecution.runPipeline())
+    try {
+      assert(setupEntered.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
+      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+
+      val executions = Seq(setupContext.pipelineExecution, runningContext.pipelineExecution)
+      executions.foreach(_.requestStop())
+      val (closer, closeError) = runInThread(executions.foreach(_.stopPipeline()))
+      awaitConditionFor(2000)(!closer.isAlive)
+      assert(closer.isAlive, "The close returned while the run in setup was still held.")
+
+      releaseSetup.countDown()
+      closer.join(60 * 1000)
+      setupRunner.join(60 * 1000)
+      runningRunner.join(60 * 1000)
+      assert(!closer.isAlive, "The close did not return.")
+      assert(closeError.get() == null, s"The close failed: ${closeError.get()}")
+      assert(setupRunError.get() == null && runningRunError.get() == null)
+      assert(runStates(setupContext) == Seq(RunState.CANCELED))
+      assert(runStates(runningContext) == Seq(RunState.CANCELED))
+      assert(flowStatuses(setupContext).isEmpty, "The run in setup recorded a flow.")
+      assert(spark.streams.active.isEmpty, "A stream is still active.")
+    } finally {
+      releaseSetup.countDown()
+      releaseGate()
+      setupRunner.join(60 * 1000)
+      runningRunner.join(60 * 1000)
+    }
+  }
+
+  private def streamListenerCount: Int = {
+    spark.streams.listListeners().count(_.isInstanceOf[StreamListener])
+  }
+
+  /** A logger whose queueing fails, so a run's graph is published and then its start fails. */
+  private def failingQueueLogger(callback: PipelineEvent => Unit): FlowProgressEventLogger = {
+    new FlowProgressEventLogger(eventCallback = callback) {
+      override def recordQueued(flow: ResolvedFlow): Unit = {
+        throw new IllegalStateException("The event logger failed.")
+      }
+    }
+  }
+
+  test("a stop from the FAILED callback of a run whose start failed returns without waiting") {
+    resetGate()
+    val input = newStreamingInput()
+    val listenersBefore = streamListenerCount
+    val stopResult = new AtomicReference[Try[Unit]]()
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == RunProgress(RunState.FAILED)) {
+          stopResult.set(Try(pipelineExecution.stopPipeline()))
+        }
+      }
+      override lazy val flowProgressEventLogger: FlowProgressEventLogger =
+        failingQueueLogger(eventCallback)
+    }
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "5000") {
+      val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+      runner.join(60 * 1000)
+      assert(!runner.isAlive, "runPipeline did not return.")
+      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+      assert(stopResult.get() != null && stopResult.get().isSuccess,
+        s"The stop from the FAILED callback did not return: ${stopResult.get()}")
+      assert(runStates(updateContext) == Seq(RunState.FAILED))
+      assert(streamListenerCount == listenersBefore, "The failed start left a listener registered.")
+    }
+  }
+
+  test("a stop after a failed startPipeline returns, since the failure has been reported") {
+    resetGate()
+    val input = newStreamingInput()
+    val listenersBefore = streamListenerCount
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot) {
+      override lazy val flowProgressEventLogger: FlowProgressEventLogger =
+        failingQueueLogger(eventCallback)
+    }
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "5000") {
+      intercept[IllegalStateException](updateContext.pipelineExecution.startPipeline())
+      val (stopper, stopError) = runInThread(updateContext.pipelineExecution.stopPipeline())
+      stopper.join(30 * 1000)
+      assert(!stopper.isAlive, "stopPipeline did not return.")
+      assert(stopError.get() == null, s"stopPipeline failed: ${stopError.get()}")
+      assert(runStates(updateContext) == Seq(RunState.FAILED))
+      assert(streamListenerCount == listenersBefore, "The failed start left a listener registered.")
+    }
+  }
+
+  test("a setup failure after a stop is recorded reports FAILED, since the failure decides it") {
+    resetGate()
+    val setupEntered = new CountDownLatch(1)
+    val releaseSetup = new CountDownLatch(1)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "failing_stream",
+        query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+          setupEntered.countDown()
+          releaseSetup.await(60, TimeUnit.SECONDS)
+          throw new IllegalStateException("The flow failed to analyze.")
+        }))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+    try {
+      assert(setupEntered.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
+      val (stopper, stopError) = runInThread(updateContext.pipelineExecution.stopPipeline())
+      awaitTimedWaiting(stopper)
+
+      releaseSetup.countDown()
+      stopper.join(60 * 1000)
+      runner.join(60 * 1000)
+      assert(!stopper.isAlive && !runner.isAlive, "The stop or the run did not return.")
+      assert(stopError.get() == null, s"stopPipeline failed: ${stopError.get()}")
+      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+      assert(runStates(updateContext) == Seq(RunState.FAILED), s"${runStates(updateContext)}")
+    } finally {
+      releaseSetup.countDown()
+      releaseGate()
+      runner.join(60 * 1000)
+    }
+  }
+
+  test("a stop during a checkpoint reset waits for the tables to be materialized") {
+    resetGate()
+    releaseGate()
+    val input = newStreamingInput()
+    def pipeline: DataflowGraph = streamingPipeline(input, "held_stream").toDataflowGraph
+    val root = Files.createTempDirectory("held-checkpoints").toFile.getCanonicalPath
+    val tableName = fullyQualifiedIdentifier("held_stream").quotedString
+    spark.conf.set("fs.file.impl", classOf[HoldingLocalFileSystem].getName)
+    spark.conf.set("fs.file.impl.disable.cache", "true")
+    try {
+      // A first run that completes, so that the full refresh has a checkpoint to roll.
+      val firstRun = TestPipelineUpdateContext(spark, pipeline, root)
+      firstRun.pipelineExecution.runPipeline()
+      assert(runStates(firstRun) == Seq(RunState.COMPLETED))
+      assert(spark.table(tableName).count() > 0L, "The first run wrote no rows.")
+
+      val checkpointEntered = new CountDownLatch(1)
+      val releaseCheckpoint = new CountDownLatch(1)
+      PipelineRunStopSuite.holdCheckpointMkdirs = Some((checkpointEntered, releaseCheckpoint))
+      val fullRefresh = TestPipelineUpdateContext(
+        spark, pipeline, root, fullRefreshTables = AllTables)
+      val (runner, runError) = runInThread(fullRefresh.pipelineExecution.runPipeline())
+      try {
+        assert(
+          checkpointEntered.await(60, TimeUnit.SECONDS),
+          "The full refresh never reset a checkpoint.")
+        val (stopper, stopError) = runInThread(fullRefresh.pipelineExecution.stopPipeline())
+        awaitTimedWaiting(stopper)
+
+        releaseCheckpoint.countDown()
+        stopper.join(60 * 1000)
+        runner.join(60 * 1000)
+        assert(!stopper.isAlive && !runner.isAlive, "The stop or the run did not return.")
+        assert(stopError.get() == null, s"stopPipeline failed: ${stopError.get()}")
+        assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+        assert(runStates(fullRefresh) == Seq(RunState.CANCELED))
+        // The run was canceled in setup, so no graph was published. Without the check after
+        // materialization, one would be.
+        assert(fullRefresh.pipelineExecution.graphExecution.isEmpty, "A graph was published.")
+        // The full refresh truncated the table after its reset, so setup finished before the run
+        // was canceled.
+        assert(spark.table(tableName).count() == 0L, "The table was not materialized.")
+        val started = flowStatuses(fullRefresh).filter { status =>
+          status == FlowStatus.STARTING || status == FlowStatus.RUNNING
+        }
+        assert(started.isEmpty, s"A flow started: $started")
+      } finally {
+        releaseCheckpoint.countDown()
+        PipelineRunStopSuite.holdCheckpointMkdirs = None
+        runner.join(60 * 1000)
+      }
+    } finally {
+      spark.conf.unset("fs.file.impl")
+      spark.conf.unset("fs.file.impl.disable.cache")
+      PipelineRunStopSuite.holdCheckpointMkdirs = None
+    }
+  }
+
+  test("a dry run stopped before it starts reports CANCELED without resolving the graph") {
+    resetGate()
+    val input = newStreamingInput()
+    val resolutions = new AtomicInteger()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "blocked_stream",
+        query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+          resolutions.incrementAndGet()
+          input.toDF().filter(blockingUdf(col("value"))).logicalPlan
+        }))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+
+    updateContext.pipelineExecution.stopPipeline()
+    updateContext.pipelineExecution.dryRunPipeline()
+
+    assert(runStates(updateContext) == Seq(RunState.CANCELED))
+    assert(resolutions.get() == 0, "The graph was resolved after the stop.")
+  }
+
+  test("a dry run stopped during resolution reports CANCELED once resolution ends") {
+    resetGate()
+    val input = newStreamingInput()
+    val resolutionEntered = new CountDownLatch(1)
+    val releaseResolution = new CountDownLatch(1)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "blocked_stream",
+        query = Option(heldFlowFunc(
+          () => {
+            resolutionEntered.countDown()
+            releaseResolution.await(60, TimeUnit.SECONDS)
+            ()
+          },
+          input)))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val (dryRunner, dryRunError) = runInThread(updateContext.pipelineExecution.dryRunPipeline())
+    try {
+      assert(resolutionEntered.await(60, TimeUnit.SECONDS), "Resolution never reached the flow.")
+      val (stopper, stopError) = runInThread(updateContext.pipelineExecution.stopPipeline())
+      awaitTimedWaiting(stopper)
+
+      releaseResolution.countDown()
+      stopper.join(60 * 1000)
+      dryRunner.join(60 * 1000)
+      assert(!stopper.isAlive && !dryRunner.isAlive, "The stop or the dry run did not return.")
+      assert(stopError.get() == null, s"stopPipeline failed: ${stopError.get()}")
+      assert(dryRunError.get() == null, s"dryRunPipeline failed: ${dryRunError.get()}")
+      assert(runStates(updateContext) == Seq(RunState.CANCELED))
+    } finally {
+      releaseResolution.countDown()
+      releaseGate()
+      dryRunner.join(60 * 1000)
+    }
+  }
+
+  test("a dry run that is not stopped reports completion") {
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      new TestGraphRegistrationContext(spark) {
+        registerMaterializedView("from_range", query = dfFlowFunc(spark.range(3).toDF()))
+      }.toDataflowGraph,
+      storageRoot)
+
+    updateContext.pipelineExecution.dryRunPipeline()
+
+    assert(runStates(updateContext) == Seq(RunState.COMPLETED))
+  }
+
+  test("an exception the CANCELED callback throws reaches the caller of startPipeline") {
+    resetGate()
+    val input = newStreamingInput()
+    val canceledError = new RuntimeException("The run was canceled.")
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == RunProgress(RunState.CANCELED)) throw canceledError
+      }
+    }
+
+    updateContext.pipelineExecution.requestStop()
+    val thrown = intercept[RuntimeException](updateContext.pipelineExecution.startPipeline())
+
+    assert(thrown eq canceledError)
+    assert(runStates(updateContext) == Seq(RunState.CANCELED))
+    assert(spark.streams.active.isEmpty, "A stream started.")
+  }
+
+  test("a run canceled in setup keeps its caller's interrupt status") {
+    resetGate()
+    val input = newStreamingInput()
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot)
+    updateContext.pipelineExecution.requestStop()
+
+    Thread.currentThread().interrupt()
+    try {
+      updateContext.pipelineExecution.runPipeline()
+      assert(Thread.currentThread().isInterrupted, "The caller's interrupt was cleared.")
+    } finally {
+      Thread.interrupted()
+    }
+    assert(runStates(updateContext) == Seq(RunState.CANCELED))
+  }
+
+  test("an exception the CANCELED callback throws reaches runPipeline for a stop in setup") {
+    resetGate()
+    val input = newStreamingInput()
+    val setupEntered = new CountDownLatch(1)
+    val releaseSetup = new CountDownLatch(1)
+    val canceledError = new RuntimeException("The run was canceled.")
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "held_stream",
+        query = Option(heldFlowFunc(
+          () => {
+            setupEntered.countDown()
+            releaseSetup.await(60, TimeUnit.SECONDS)
+            ()
+          },
+          input)))
+    }
+    val updateContext =
+      new TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot) {
+        override val eventCallback: PipelineEvent => Unit = { event =>
+          eventBuffer.addEvent(event)
+          if (event.details == RunProgress(RunState.CANCELED)) throw canceledError
+        }
+      }
+    val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+    try {
+      assert(setupEntered.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
+      val (stopper, stopError) = runInThread(updateContext.pipelineExecution.stopPipeline())
+      awaitTimedWaiting(stopper)
+
+      releaseSetup.countDown()
+      stopper.join(60 * 1000)
+      runner.join(60 * 1000)
+      assert(!stopper.isAlive && !runner.isAlive, "The stop or the run did not return.")
+      assert(stopError.get() == null, s"stopPipeline failed: ${stopError.get()}")
+      assert(runError.get() eq canceledError, s"runPipeline ended with ${runError.get()}.")
+      assert(runStates(updateContext) == Seq(RunState.CANCELED))
+    } finally {
+      releaseSetup.countDown()
+      releaseGate()
+      runner.join(60 * 1000)
+    }
+  }
+
+  test("a stop that times out in setup throws, and the run ends once setup reaches the stop") {
+    resetGate()
+    val input = newStreamingInput()
+    val setupEntered = new CountDownLatch(1)
+    val releaseSetup = new CountDownLatch(1)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "held_stream",
+        query = Option(heldFlowFunc(
+          () => {
+            setupEntered.countDown()
+            releaseSetup.await(60, TimeUnit.SECONDS)
+            ()
+          },
+          input)))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "1000") {
+      val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+      try {
+        assert(setupEntered.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
+        intercept[TimeoutException](updateContext.pipelineExecution.stopPipeline())
+        assert(runStates(updateContext).isEmpty, "The run reported while setup was held.")
+
+        releaseSetup.countDown()
+        runner.join(60 * 1000)
+        assert(!runner.isAlive, "The run did not return after setup was released.")
+        assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+        assert(runStates(updateContext) == Seq(RunState.CANCELED))
+        assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
+        assert(PipelineRunStopSuite.entered.getCount == 1L, "A flow's UDF ran.")
+      } finally {
+        releaseSetup.countDown()
+        releaseGate()
+        runner.join(60 * 1000)
+      }
+    }
+  }
+
+  test("a pending interrupt of the caller ends the run as CANCELED at the next stage") {
+    resetGate()
+    val input = newStreamingInput()
+    val resolutions = new AtomicInteger()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "blocked_stream",
+        query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+          resolutions.incrementAndGet()
+          input.toDF().filter(blockingUdf(col("value"))).logicalPlan
+        }))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+
+    Thread.currentThread().interrupt()
+    try {
+      updateContext.pipelineExecution.runPipeline()
+      assert(Thread.currentThread().isInterrupted, "The caller's interrupt was cleared.")
+    } finally {
+      Thread.interrupted()
+    }
+    assert(runStates(updateContext) == Seq(RunState.CANCELED))
+    // The stage that would resolve the graph never started.
+    assert(resolutions.get() == 0, "The graph was resolved after the interrupt.")
+    assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
+    assert(spark.streams.active.isEmpty, "A stream started.")
+  }
+
+  test("a setup step the caller's interrupt cuts short ends the run as CANCELED") {
+    // Flows are resolved on other threads, so the step interrupts the caller, as an interrupt of
+    // the caller during setup does.
+    val caller = Thread.currentThread()
+    Seq[(String, () => Throwable, RunState)](
+      ("an interrupted step", () => new ClosedByInterruptException(), RunState.CANCELED),
+      ("a failed step", () => new IllegalStateException("The flow failed."), RunState.FAILED)
+    ).foreach { case (kind, failure, expected) =>
+      resetGate()
+      val pipelineDef = new TestGraphRegistrationContext(spark) {
+        registerTable(
+          "failing_stream",
+          query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+            if (expected == RunState.CANCELED) caller.interrupt()
+            throw failure()
+          }))
+      }
+      val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+      try {
+        updateContext.pipelineExecution.runPipeline()
+        assert(
+          runStates(updateContext) == Seq(expected),
+          s"$kind reported ${runStates(updateContext)}.")
+        assert(Thread.currentThread().isInterrupted == (expected == RunState.CANCELED),
+          s"$kind left the caller's interrupt status wrong.")
+      } finally {
+        Thread.interrupted()
+      }
+      assert(!flowStatuses(updateContext).contains(FlowStatus.STARTING), s"$kind started a flow.")
+    }
+  }
+
 }

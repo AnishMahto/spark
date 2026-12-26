@@ -16,7 +16,7 @@
  */
 
 package org.apache.spark.sql.pipelines.graph
-import java.util.concurrent.{ConcurrentHashMap, TimeoutException}
+import java.util.concurrent.ConcurrentHashMap
 
 import scala.concurrent.ExecutionContext
 import scala.jdk.CollectionConverters._
@@ -204,20 +204,6 @@ abstract class GraphExecution(
       .map(_.toInt) // Flow-level conf
       // Pipeline-level conf, else default flow retry limit
       .getOrElse(env.spark.sessionState.conf.maxFlowRetryAttempts)
-  }
-
-  /**
-   * Stop a thread timeout.
-   */
-  def stopThread(thread: Thread): Unit = {
-    // Don't wait to join if current thread is the thread to stop
-    if (thread.threadId != Thread.currentThread().threadId) {
-      thread.join(env.spark.sessionState.conf.timeoutMsForTerminationJoinAndLock)
-      // thread is alive after we join.
-      if (thread.isAlive) {
-        throw new TimeoutException("Failed to stop the update due to a hanging control thread.")
-      }
-    }
   }
 }
 

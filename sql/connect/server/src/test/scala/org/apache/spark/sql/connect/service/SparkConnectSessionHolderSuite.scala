@@ -19,7 +19,8 @@ package org.apache.spark.sql.connect.service
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.util.concurrent.{TimeoutException, TimeUnit}
+import java.util.concurrent.{CountDownLatch, TimeoutException, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -30,21 +31,36 @@ import scala.util.control.NonFatal
 import com.google.common.collect.Lists
 import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.{SparkEnv, SparkException, SparkIllegalArgumentException}
+import org.apache.spark.{
+  SparkEnv,
+  SparkException,
+  SparkIllegalArgumentException,
+  SparkIllegalStateException
+}
 import org.apache.spark.api.python.SimplePythonFunction
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.{IntegratedUDFTestUtils, Row}
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Cast
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, SubqueryAlias}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Filter,
+  Join,
+  LogicalPlan,
+  SubqueryAlias
+}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.{PythonTestDepsChecker, SparkConnectTestUtils}
 import org.apache.spark.sql.connect.common.InvalidPlanInput
 import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.connect.planner.{PythonStreamingQueryListener, SparkConnectPlanner, StreamingForeachBatchHelper}
 import org.apache.spark.sql.connect.planner.StreamingForeachBatchHelper.ForeachBatchCleaner
+import org.apache.spark.sql.expressions.UserDefinedFunction
+import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.pipelines.graph.{DataflowGraph, PipelineUpdateContextImpl}
-import org.apache.spark.sql.pipelines.logging.PipelineEvent
+import org.apache.spark.sql.pipelines.common.RunState
+import org.apache.spark.sql.pipelines.graph.{DataflowGraph, FlowAnalysis, PipelineExecution, PipelineUpdateContextImpl, QueryContext, QueryOrigin, Table, UntypedFlow}
+import org.apache.spark.sql.pipelines.logging.{PipelineEvent, RunProgress}
 import org.apache.spark.sql.streaming.StreamingQueryListener
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.LongType
@@ -808,6 +824,45 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       "pipeline execution was not removed")
   }
 
+  test("Closing a session stops each pipeline execution even if a stop fails") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    val requested = mutable.ArrayBuffer[String]()
+    val stopped = mutable.ArrayBuffer[String]()
+    val requestedAtWaits = mutable.ArrayBuffer[Int]()
+    Seq("first_graph", "second_graph").foreach { graphId =>
+      val pipelineUpdateContext = new PipelineUpdateContextImpl(
+        new DataflowGraph(Seq(), Seq(), Seq(), Seq()),
+        (_: PipelineEvent) => None,
+        storageRoot = "file:///test_storage_root") {
+        override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
+          override def executionStarted: Boolean = true
+          override def requestStop(): Unit = requested.synchronized { requested += graphId }
+          override def stopPipeline(): Unit = {
+            requestedAtWaits.synchronized { requestedAtWaits += requested.size }
+            stopped.synchronized { stopped += graphId }
+            throw new TimeoutException(s"The stop of $graphId timed out.")
+          }
+        }
+      }
+      sessionHolder.cachePipelineExecution(graphId, pipelineUpdateContext)
+    }
+    val graphId = sessionHolder.dataflowGraphRegistry.createDataflowGraph(
+      defaultCatalog = "spark_catalog",
+      defaultDatabase = "default",
+      defaultSqlConf = Map.empty)
+
+    sessionHolder.close()
+
+    assert(requested.sorted == Seq("first_graph", "second_graph"), s"Requested: $requested")
+    assert(stopped.sorted == Seq("first_graph", "second_graph"), s"Stopped: $stopped")
+    assert(requestedAtWaits == Seq(2, 2), s"Stops requested before each wait: $requestedAtWaits")
+    assert(sessionHolder.getPipelineExecution("first_graph").isEmpty)
+    assert(sessionHolder.getPipelineExecution("second_graph").isEmpty)
+    // The cleanup that follows the pipeline stops ran too.
+    assert(sessionHolder.dataflowGraphRegistry.getDataflowGraph(graphId).isEmpty)
+  }
+
   gridTest("Actively cache data source reads")(Seq(true, false)) { enabled =>
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     val planner = new SparkConnectPlanner(sessionHolder)
@@ -843,4 +898,184 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     }
     assertPlanCache(sessionHolder, Some(expected))
   }
+
+  test("closing a session waits for a run in setup and cancels a running run, each once") {
+    PipelineRunHolds.reset()
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    val storageRoot = "file://" + Files.createTempDirectory("session-close-storage").toFile.getPath
+
+    def table(name: String): TableIdentifier =
+      TableIdentifier(name, Some("default"), Some("spark_catalog"))
+    def batchGraph(name: String, plan: () => LogicalPlan): DataflowGraph = {
+      val flow = UntypedFlow(
+        identifier = table(name),
+        destinationIdentifier = table(name),
+        func = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ => plan() },
+        queryContext = QueryContext(Some("spark_catalog"), Some("default")),
+        sqlConf = Map.empty,
+        once = false,
+        origin = QueryOrigin())
+      val destination = Table(
+        identifier = table(name),
+        specifiedSchema = None,
+        partitionCols = None,
+        clusterCols = None,
+        normalizedPath = None,
+        properties = Map.empty,
+        comment = None,
+        origin = QueryOrigin(),
+        isStreamingTable = false,
+        format = None)
+      new DataflowGraph(Seq(flow), Seq(destination), Seq(), Seq())
+    }
+
+    // The first run is held in setup, while its flow is being planned, before it changes anything.
+    val setupHeld = new CountDownLatch(1)
+    val releaseSetup = new CountDownLatch(1)
+    val setupGraph = batchGraph("setup_table", () => {
+      setupHeld.countDown()
+      releaseSetup.await(60, TimeUnit.SECONDS)
+      spark.range(1).logicalPlan
+    })
+    // The second run is a batch flow whose UDF holds it while the run executes.
+    val runningGraph = batchGraph(
+      "running_table",
+      () => spark.range(3).select(PipelineRunHolds.blockingUdf(col("id"))).logicalPlan)
+
+    val setupEvents = mutable.ArrayBuffer[PipelineEvent]()
+    val runningEvents = mutable.ArrayBuffer[PipelineEvent]()
+    val setupReported = new CountDownLatch(1)
+    val runningReported = new CountDownLatch(1)
+    val setupContext = new PipelineUpdateContextImpl(
+      setupGraph,
+      (e: PipelineEvent) => setupEvents.synchronized {
+        setupEvents += e
+        if (e.details == RunProgress(RunState.CANCELED)) setupReported.countDown()
+      },
+      storageRoot = storageRoot)
+    val runningContext = new PipelineUpdateContextImpl(
+      runningGraph,
+      (e: PipelineEvent) => runningEvents.synchronized {
+        runningEvents += e
+        if (e.details == RunProgress(RunState.CANCELED)) runningReported.countDown()
+      },
+      storageRoot = storageRoot)
+    sessionHolder.cachePipelineExecution("setup_graph", setupContext)
+    sessionHolder.cachePipelineExecution("running_graph", runningContext)
+
+    def runInThread(body: => Unit): (Thread, AtomicReference[Throwable]) = {
+      val error = new AtomicReference[Throwable]()
+      val thread = new Thread(() => {
+        try body
+        catch { case e: Throwable => error.set(e) }
+      })
+      thread.start()
+      (thread, error)
+    }
+    val (setupRunner, setupError) = runInThread(setupContext.pipelineExecution.runPipeline())
+    val (runningRunner, runningError) =
+      runInThread(runningContext.pipelineExecution.runPipeline())
+    try {
+      assert(setupHeld.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
+      assert(PipelineRunHolds.entered.await(60, TimeUnit.SECONDS), "The running UDF never ran.")
+
+      // Closing stops both runs. Once the running run has reported, closing must still be
+      // waiting for the held run in setup.
+      val closedAfterSetupReported = new AtomicBoolean(false)
+      val (closer, closeError) = runInThread {
+        sessionHolder.close()
+        closedAfterSetupReported.set(setupReported.getCount == 0)
+      }
+      assert(runningReported.await(60, TimeUnit.SECONDS), "The running run never reported.")
+      closer.join(2000)
+      assert(closer.isAlive, "Closing the session returned while the run in setup was held.")
+
+      releaseSetup.countDown()
+      closer.join(60 * 1000)
+      setupRunner.join(60 * 1000)
+      runningRunner.join(60 * 1000)
+      assert(!closer.isAlive, "Closing the session did not return.")
+      assert(closedAfterSetupReported.get(), "Closing returned before the run in setup reported.")
+      assert(closeError.get() == null, s"Closing the session failed: ${closeError.get()}")
+      assert(setupError.get() == null, s"The run in setup failed: ${setupError.get()}")
+      assert(runningError.get() == null, s"The running run failed: ${runningError.get()}")
+
+      def states(events: Seq[PipelineEvent]): Seq[RunState] =
+        events.map(_.details).collect { case RunProgress(state) => state }
+      assert(states(setupEvents.toSeq) == Seq(RunState.CANCELED), s"Setup: $setupEvents")
+      assert(setupEvents.forall(_.details.isInstanceOf[RunProgress]), "A flow was recorded.")
+      assert(states(runningEvents.toSeq) == Seq(RunState.CANCELED), s"Running: $runningEvents")
+    } finally {
+      releaseSetup.countDown()
+      PipelineRunHolds.gate.countDown()
+      setupRunner.join(60 * 1000)
+      runningRunner.join(60 * 1000)
+    }
+  }
+
+  test("Registering a pipeline run after its session closed fails, and does not cache it") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    sessionHolder.close()
+    val pipelineUpdateContext = new PipelineUpdateContextImpl(
+      new DataflowGraph(Seq(), Seq(), Seq(), Seq()),
+      (_: PipelineEvent) => None,
+      storageRoot = "file:///test_storage_root")
+
+    val error = intercept[SparkIllegalStateException] {
+      sessionHolder.cachePipelineExecution("late_graph", pipelineUpdateContext)
+    }
+    assert(
+      error.getCondition ==
+        "SPARK_CONNECT_ILLEGAL_STATE.SESSION_MANAGEMENT_SESSION_ALREADY_CLOSED")
+    assert(sessionHolder.getPipelineExecution("late_graph").isEmpty)
+  }
+
+  test("Removing all pipeline executions requests every stop before waiting for any") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    val requested = mutable.ArrayBuffer[String]()
+    val requestedAtWaits = mutable.ArrayBuffer[Int]()
+    Seq("first_graph", "second_graph").foreach { graphId =>
+      val pipelineUpdateContext = new PipelineUpdateContextImpl(
+        new DataflowGraph(Seq(), Seq(), Seq(), Seq()),
+        (_: PipelineEvent) => None,
+        storageRoot = "file:///test_storage_root") {
+        override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
+          override def executionStarted: Boolean = true
+          override def requestStop(): Unit = requested.synchronized { requested += graphId }
+          override def stopPipeline(): Unit = {
+            requestedAtWaits.synchronized { requestedAtWaits += requested.size }
+            throw new TimeoutException(s"The stop of $graphId timed out.")
+          }
+        }
+      }
+      sessionHolder.cachePipelineExecution(graphId, pipelineUpdateContext)
+    }
+
+    sessionHolder.removeAllPipelineExecutions()
+
+    assert(requested.sorted == Seq("first_graph", "second_graph"), s"Requested: $requested")
+    assert(requestedAtWaits == Seq(2, 2), s"Stops requested before each wait: $requestedAtWaits")
+    assert(sessionHolder.getPipelineExecution("first_graph").isEmpty)
+    assert(sessionHolder.getPipelineExecution("second_graph").isEmpty)
+  }
+}
+
+/** Holds a running batch flow's UDF, so a test can close a session while the run executes. */
+object PipelineRunHolds {
+  @volatile var gate: CountDownLatch = new CountDownLatch(1)
+  @volatile var entered: CountDownLatch = new CountDownLatch(1)
+
+  def reset(): Unit = {
+    gate = new CountDownLatch(1)
+    entered = new CountDownLatch(1)
+  }
+
+  def blockingUdf: UserDefinedFunction = udf((_: Long) => {
+    entered.countDown()
+    gate.await(2, TimeUnit.MINUTES)
+    true
+  })
 }

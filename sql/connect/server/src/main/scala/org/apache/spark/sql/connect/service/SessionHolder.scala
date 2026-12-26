@@ -25,6 +25,7 @@ import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 import scala.util.Try
+import scala.util.control.NonFatal
 
 import com.google.common.base.Ticker
 import com.google.common.cache.{Cache, CacheBuilder}
@@ -44,7 +45,7 @@ import org.apache.spark.sql.connect.pipelines.DataflowGraphRegistry
 import org.apache.spark.sql.connect.planner.PythonStreamingQueryListener
 import org.apache.spark.sql.connect.planner.StreamingForeachBatchHelper
 import org.apache.spark.sql.connect.service.SessionHolder.{ERROR_CACHE_SIZE, ERROR_CACHE_TIMEOUT_SEC}
-import org.apache.spark.sql.pipelines.graph.PipelineUpdateContext
+import org.apache.spark.sql.pipelines.graph.{PipelineExecution, PipelineUpdateContext}
 import org.apache.spark.sql.streaming.StreamingQueryListener
 import org.apache.spark.util.{SystemClock, Utils}
 
@@ -407,6 +408,13 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       return
     }
 
+    // The runs leave the cache and are asked to stop before any cleanup below, which can block, so
+    // that no run is left to start its flows while the session is cleaned up.
+    val runs = takePipelineExecutionsAndRequestStops()
+    // Waits, up to the termination timeout for each run, before the cleanup below tears down what
+    // setup needs. A run that has not stopped by then is logged, and the cleanup proceeds.
+    awaitPipelineStops(runs)
+
     // Note on the below notes about concurrency:
     // While closing the session can potentially race with operations started on the session, the
     // intended use is that the client session will get closed when it's really not used anymore,
@@ -421,8 +429,6 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     SparkConnectService.streamingSessionManager.cleanupRunningQueries(this, blocking = true)
     streamingForeachBatchRunnerCleanerCache.cleanUpAll() // Clean up any streaming workers.
     removeAllListeners() // removes all listener and stop python listener processes if necessary.
-    // Stops all pipeline execution and clears the pipeline execution cache
-    removeAllPipelineExecutions()
 
     // Clean up dataflow graphs
     dataflowGraphRegistry.dropAllDataflowGraphs()
@@ -555,7 +561,12 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
    */
   private[connect] def cachePipelineExecution(
       graphId: String,
-      pipelineUpdateContext: PipelineUpdateContext): Unit = {
+      pipelineUpdateContext: PipelineUpdateContext): Unit = pipelineExecutions.synchronized {
+    // Under the monitor, a run either registers before the close takes the cache, and is stopped by
+    // it, or fails here, since the close has already begun.
+    if (closedTimeMs.isDefined) {
+      throw IllegalStateErrors.sessionAlreadyClosed(key.toString)
+    }
     pipelineExecutions.compute(
       graphId,
       (_, existing) => {
@@ -567,25 +578,39 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       })
   }
 
-  /** Stops the pipeline execution and removes it from the cache. */
-  private def removeCachedPipelineExecution(graphId: String): Unit = {
-    pipelineExecutions.compute(
-      graphId,
-      (_, context) => {
-        if (context.pipelineExecution.executionStarted) {
-          context.pipelineExecution.stopPipeline()
-        }
-        // Remove the execution.
-        null
-      })
+  /**
+   * Takes every pipeline execution out of the cache and requests each one's stop. Every stop is
+   * requested before any is waited for, so a slow or failing stop of one run does not delay or
+   * prevent the others.
+   */
+  private def takePipelineExecutionsAndRequestStops(): Seq[PipelineExecution] = {
+    val executions = pipelineExecutions.synchronized {
+      val all = pipelineExecutions.values().asScala.map(_.pipelineExecution).toSeq
+      pipelineExecutions.clear()
+      all
+    }
+    executions.foreach(_.requestStop())
+    executions
+  }
+
+  /** Waits for each stop in turn. A stop that fails is logged, and the rest still wait. */
+  private def awaitPipelineStops(executions: Seq[PipelineExecution]): Unit = {
+    var interrupted = false
+    executions.foreach { execution =>
+      try {
+        execution.stopPipeline()
+      } catch {
+        case e if NonFatal(e) || e.isInstanceOf[InterruptedException] =>
+          interrupted ||= e.isInstanceOf[InterruptedException]
+          logWarning("Failed to stop a pipeline execution.", e)
+      }
+    }
+    if (interrupted) Thread.currentThread().interrupt()
   }
 
   /** Stops all pipeline executions and clears the pipeline execution cache. */
   def removeAllPipelineExecutions(): Unit = {
-    pipelineExecutions.forEach((graphId, _) => {
-      removeCachedPipelineExecution(graphId)
-    })
-    pipelineExecutions.clear()
+    awaitPipelineStops(takePipelineExecutionsAndRequestStops())
   }
 
   /**
