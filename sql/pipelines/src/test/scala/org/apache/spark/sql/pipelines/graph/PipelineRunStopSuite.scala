@@ -631,6 +631,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val rows = if (spark.catalog.tableExists(tableName)) spark.table(tableName).count() else 0L
     assert(rows == 0L, s"The write ran after a stop that came before it began: $rows rows.")
     assert(result == ExecutionResult.STOPPED, s"The flow that did not write ended as $result.")
+    assert(
+      !flowStatuses(updateContext).contains(FlowStatus.RUNNING),
+      s"A flow whose stop claimed it reported progress: ${flowStatuses(updateContext)}.")
   }
 
   test("a batch flow's final event is claimed once, by a stop or by the write's end") {

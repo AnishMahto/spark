@@ -185,6 +185,9 @@ trait FlowExecution {
    * Claims the final event of this attempt. The first claim wins, and its claimant sends the event.
    */
   private[graph] def claimFinalEvent(): Boolean = finalEventClaimed.compareAndSet(false, true)
+
+  /** Whether the final event of this attempt has been claimed. */
+  private[graph] def hasClaimedFinalEvent: Boolean = finalEventClaimed.get
 }
 
 object FlowExecution {
@@ -308,7 +311,8 @@ class BatchTableWrite(
 
   def executeInternal(): Future[Unit] = {
     SparkSessionUtils.withSqlConf(spark, sqlConf.toList: _*) {
-      updateContext.flowProgressEventLogger.recordRunning(flow = flow)
+      // A flow whose final event is claimed has ended, so it reports no later progress.
+      if (!hasClaimedFinalEvent) updateContext.flowProgressEventLogger.recordRunning(flow = flow)
       val data = graph.reanalyzeFlow(flow, sessionCaseSensitive).df
       val future = Future {
         // Job tags are per thread, and this thread runs other flows later.
