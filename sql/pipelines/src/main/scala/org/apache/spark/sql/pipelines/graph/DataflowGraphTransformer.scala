@@ -145,8 +145,16 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
         finished.get()
       } catch {
         case exn: ExecutionException =>
+          val cause = exn.getCause
+          // An interrupt raised on a resolution thread, even wrapped, is not the caller's. Rethrown
+          // as is, it would read as the caller's interrupt, so it is reported as a failure.
+          if (PipelineExecution.interruptsIn(Seq(cause)).nonEmpty) {
+            val failure = new IllegalStateException("A flow's resolution was interrupted.")
+            failure.addSuppressed(cause)
+            throw failure
+          }
           // Computation threw the exception that is the cause of exn
-          throw exn.getCause
+          throw cause
       }
       outstanding -= 1
     }

@@ -103,8 +103,7 @@ abstract class GraphExecution(
             }
           )
         case Success(ExecutionResult.STOPPED) =>
-        // We already recorded a STOPPED event in [[FlowExecution.stopFlow()]].
-        // We don't need to log another one here.
+        // [[GraphExecution.stopFlow]] records the STOPPED event, so this result needs no event.
         case Success(ExecutionResult.FINISHED) if !flowExecution.isStreaming =>
           // Reset consecutive failure count on success
           flowToNumConsecutiveFailure.put(flow.identifier, 0)

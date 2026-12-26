@@ -39,8 +39,9 @@ import org.apache.spark.sql.pipelines.logging.{
  * flows.
  *
  * A run is single use. It passes through the stages of an update and reports exactly one
- * terminal event. A stop is checked when each stage starts, and a pending interrupt of the caller
- * counts as a stop. A stop from another thread then waits for `doneSignal`.
+ * terminal event, except that a dry run which fails to resolve throws to its caller and reports
+ * none, as it did before. A stop is checked when each stage starts, and a pending interrupt of the
+ * caller counts as a stop. A stop from another thread then waits for `doneSignal`.
  *
  * @param context The context for this pipeline update.
  */
@@ -308,26 +309,18 @@ class PipelineExecution(context: PipelineUpdateContext) {
   }
 
   /**
-   * Whether a step failed because the caller was interrupted. Its cause chain must hold an
-   * interrupt, and either the caller's interrupt flag is set or the step threw
-   * InterruptedException, which clears the flag.
+   * Whether a step failed because the caller was interrupted. An interrupt in the step's own cause
+   * chain comes from the caller's wait. Resolution runs on other threads and reports their failures
+   * in `directFailures`, so an interrupt there counts only when the caller's interrupt flag is set.
    */
   private def interruptedBy(e: Throwable): Boolean = {
-    // A flow that fails to resolve carries its failure in the resolution's exception.
-    val failures = e match {
-      case u: UnresolvedPipelineException => u.directFailures.values.toSeq
+    val own = interruptsIn(Seq(e))
+    val fromResolution = e match {
+      case u: UnresolvedPipelineException => interruptsIn(u.directFailures.values.toSeq)
       case _ => Nil
     }
-    val causes = (e +: failures).flatMap { t =>
-      Iterator.iterate(t)(_.getCause).takeWhile(_ != null).take(32)
-    }
-    val interrupts = causes.filter {
-      case _: InterruptedException | _: ClosedByInterruptException => true
-      case io: InterruptedIOException => !io.isInstanceOf[SocketTimeoutException]
-      case _ => false
-    }
-    interrupts.nonEmpty && (Thread.currentThread().isInterrupted ||
-      interrupts.exists(_.isInstanceOf[InterruptedException]))
+    own.exists(_.isInstanceOf[InterruptedException]) ||
+      (Thread.currentThread().isInterrupted && (own.nonEmpty || fromResolution.nonEmpty))
   }
 
   /** Ends the run as CANCELED on this thread, and raises any failure of its callback. */
@@ -357,6 +350,18 @@ class PipelineExecution(context: PipelineUpdateContext) {
 }
 
 object PipelineExecution {
+
+  /** The interrupts in the cause chains of `throwables`. */
+  private[graph] def interruptsIn(throwables: Seq[Throwable]): Seq[Throwable] = {
+    throwables.flatMap { t =>
+      Iterator.iterate(t)(_.getCause).takeWhile(_ != null).take(32)
+    }.filter {
+      case _: InterruptedException | _: ClosedByInterruptException => true
+      case io: InterruptedIOException => !io.isInstanceOf[SocketTimeoutException]
+      case _ => false
+    }
+  }
+
 
   /**
    * The stages of a run, named after the update stages of the reference engine, and changed only

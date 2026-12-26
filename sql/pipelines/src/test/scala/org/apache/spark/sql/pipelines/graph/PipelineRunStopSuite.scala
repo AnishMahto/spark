@@ -1794,6 +1794,38 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("an interrupt wrapped in a resolution thread's error ends the run as FAILED") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "wrapped_interrupt",
+        query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+          // A LinkageError is fatal, so the flow's analysis does not capture it as a flow failure.
+          throw new LinkageError(
+            "A resolution thread failed.",
+            new InterruptedException("A resolution thread was interrupted."))
+        }))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    updateContext.pipelineExecution.runPipeline()
+    assert(runStates(updateContext) == Seq(RunState.FAILED), s"${runStates(updateContext)}")
+    assert(!Thread.currentThread().isInterrupted, "The caller was interrupted.")
+  }
+
+  test("an interrupt of a resolution thread, not the caller, ends the run as FAILED") {
+    // Flows are resolved on other threads, so this interrupt is one a resolution thread raised.
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "resolution_interrupted",
+        query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+          throw new InterruptedException("A resolution thread was interrupted.")
+        }))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    updateContext.pipelineExecution.runPipeline()
+    assert(runStates(updateContext) == Seq(RunState.FAILED), s"${runStates(updateContext)}")
+    assert(!Thread.currentThread().isInterrupted, "The caller was interrupted.")
+  }
+
   test("a dry run whose resolution is interrupted reports CANCELED") {
     val caller = Thread.currentThread()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
