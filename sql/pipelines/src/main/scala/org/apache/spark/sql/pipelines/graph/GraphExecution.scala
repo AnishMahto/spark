@@ -129,16 +129,11 @@ abstract class GraphExecution(
           log"Unhandled exception while starting flow:${MDC(LogKeys.FLOW_NAME, flow.displayName)}",
           ex
         )
-        // InterruptedException is thrown when the thread executing `startFlow` is interrupted.
-        if (ex.isInstanceOf[InterruptedException]) {
-          env.flowProgressEventLogger.recordStop(flow)
-        } else {
-          env.flowProgressEventLogger.recordFailed(
-            flow = flow,
-            exception = ex,
-            logAsWarn = false
-          )
-        }
+        env.flowProgressEventLogger.recordFailed(
+          flow = flow,
+          exception = ex,
+          logAsWarn = false
+        )
         throw ex
     }
   }

@@ -310,19 +310,13 @@ class PipelineExecution(context: PipelineUpdateContext) {
   }
 
   /**
-   * Whether a step failed because the caller was interrupted. An interrupt in the step's own cause
-   * chain comes from the caller's wait. Resolution runs on other threads and reports their failures
-   * in `directFailures`, so an interrupt there counts only when the caller's interrupt flag is set.
+   * Whether a step failed because the caller was interrupted. Only the caller's thread counts: its
+   * interrupt flag is set, or the step threw an interrupt itself. A failure that a resolution
+   * thread reports, which can wrap an interrupt, is not the caller's, and only the flag can make
+   * it so.
    */
-  private def interruptedBy(e: Throwable): Boolean = {
-    val own = interruptsIn(Seq(e))
-    val fromResolution = e match {
-      case u: UnresolvedPipelineException => interruptsIn(u.directFailures.values.toSeq)
-      case _ => Nil
-    }
-    own.exists(_.isInstanceOf[InterruptedException]) ||
-      (Thread.currentThread().isInterrupted && (own.nonEmpty || fromResolution.nonEmpty))
-  }
+  private def interruptedBy(e: Throwable): Boolean =
+    Thread.currentThread().isInterrupted || isInterruptType(e)
 
   /** Ends the run as CANCELED on this thread, and raises any failure of its callback. */
   private def cancel(): Unit = {
@@ -358,15 +352,11 @@ object PipelineExecution {
    */
   private[graph] val FinalEventGracePeriodMs: Long = 5000L
 
-  /** The interrupts in the cause chains of `throwables`. */
-  private[graph] def interruptsIn(throwables: Seq[Throwable]): Seq[Throwable] = {
-    throwables.flatMap { t =>
-      Iterator.iterate(t)(_.getCause).takeWhile(_ != null).take(32)
-    }.filter {
-      case _: InterruptedException | _: ClosedByInterruptException => true
-      case io: InterruptedIOException => !io.isInstanceOf[SocketTimeoutException]
-      case _ => false
-    }
+  /** Whether `t` is an interrupt, as raised on the thread that waits or does I/O. */
+  private[graph] def isInterruptType(t: Throwable): Boolean = t match {
+    case _: InterruptedException | _: ClosedByInterruptException => true
+    case io: InterruptedIOException => !io.isInstanceOf[SocketTimeoutException]
+    case _ => false
   }
 
 

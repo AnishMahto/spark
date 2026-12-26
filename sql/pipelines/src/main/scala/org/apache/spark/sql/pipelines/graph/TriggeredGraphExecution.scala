@@ -205,8 +205,7 @@ class TriggeredGraphExecution(
     // unable to run because we are at max concurrent execution will get priority on the next round.
     val runnableFlows: mutable.LinkedHashSet[TableIdentifier] = new mutable.LinkedHashSet()
 
-    var interrupted = false
-    while (!interrupted && !Thread.interrupted() && !stopRequested && !allFlowsDone) {
+    while (!stopRequested && !allFlowsDone) {
       // Since queries are managed by FlowExecutions, so update state based on [[FlowExecution]]s.
       flowsWithState(StreamState.RUNNING).foreach { flowIdentifier =>
         flowExecutions(flowIdentifier) match {
@@ -300,13 +299,13 @@ class TriggeredGraphExecution(
         if (stopRequested) concurrencyLimit.release() else startFlow(flow)
       }
 
-      try {
-        // Wait for the configured polling interval to avoid busy-waiting
-        // and holding one CPU core.
-        stopSignal.await(env.spark.sessionState.conf.streamStatePollingInterval, TimeUnit.SECONDS)
-      } catch {
-        case _: InterruptedException => interrupted = true
-      }
+      // Wait for the configured polling interval to avoid busy-waiting and holding one CPU core.
+      // An interrupt of this thread is not a stop, so the wait ignores it.
+      Uninterruptibles.awaitUninterruptibly(
+        stopSignal,
+        env.spark.sessionState.conf.streamStatePollingInterval,
+        TimeUnit.SECONDS)
+      Thread.interrupted()
     }
     if (stopRequested) {
       windDownAndReport(RunCanceled())

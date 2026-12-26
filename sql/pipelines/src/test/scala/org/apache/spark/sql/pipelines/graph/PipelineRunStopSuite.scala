@@ -346,7 +346,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     )
   }
 
-  test("an interrupt of the control thread stops the run's flows before it reports") {
+  test("an interrupt of the control thread is not a stop, and the run keeps running") {
     resetGate()
     val input = newStreamingInput()
     val updateContext = TestPipelineUpdateContext(
@@ -371,12 +371,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     graphExecution.start()
     assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
 
+    // The control thread ignores its interrupt, so the run goes on until it is stopped.
     controlThread.interrupt()
-    graphExecution.awaitCompletion()
+    graphExecution.stop()
 
     assert(
-      terminalReasons == Seq(UnexpectedRunFailure()),
-      s"The run reported $terminalReasons instead of exactly one failure."
+      terminalReasons == Seq(RunCanceled()),
+      s"The run reported $terminalReasons instead of exactly one cancellation."
     )
     assert(!streamsActiveAtReport, "The run reported while its stream was active.")
   }
