@@ -188,6 +188,7 @@ abstract class GraphExecution(
         }
       }
     } catch {
+      // The caller's interrupt ends the wait, and its flag is kept for the caller.
       case _: InterruptedException => Thread.currentThread().interrupt()
     }
     val pending = pendingFinalEventsLock.synchronized(pendingFinalEvents)

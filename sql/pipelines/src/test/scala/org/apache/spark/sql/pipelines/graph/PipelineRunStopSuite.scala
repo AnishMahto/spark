@@ -806,6 +806,53 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("an interrupt during the grace period ends the wait, and the outcome stands") {
+    val completedEntered = new CountDownLatch(1)
+    val releaseCompleted = new CountDownLatch(1)
+    val runReported = new CountDownLatch(1)
+    @volatile var handedOver = false
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "interrupted_grace_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value")))
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details.isInstanceOf[RunProgress]) runReported.countDown()
+        if (event.details == FlowProgress(FlowStatus.COMPLETED)) {
+          completedEntered.countDown()
+          releaseCompleted.await()
+          handedOver = true
+        }
+      }
+    }
+    val caller = Thread.currentThread()
+    // The caller is interrupted after the run reports, so the interrupt lands in the grace wait.
+    new Thread(() => {
+      runReported.await()
+      Thread.sleep(1000)
+      caller.interrupt()
+    }).start()
+    val started = System.nanoTime()
+    try {
+      updateContext.pipelineExecution.runPipeline()
+      val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+      assert(
+        elapsedMs < PipelineExecution.FinalEventGracePeriodMs,
+        s"runPipeline waited $elapsedMs ms after its caller was interrupted.")
+      assert(runStates(updateContext) == Seq(RunState.COMPLETED), s"${runStates(updateContext)}")
+      assert(Thread.currentThread().isInterrupted, "The caller's interrupt was cleared.")
+      assert(!handedOver, "The held event was handed over during the wait.")
+    } finally {
+      releaseCompleted.countDown()
+      Thread.interrupted()
+    }
+  }
+
   test("a batch write that finishes while its flow is being stopped ends as stopped") {
     resetGate()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
@@ -1980,9 +2027,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         "wrapped_interrupt",
         query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
           // A LinkageError is fatal, so the flow's analysis does not capture it as a flow failure.
+          // scalastyle:off throwerror
           throw new LinkageError(
             "A resolution thread failed.",
             new InterruptedException("A resolution thread was interrupted."))
+          // scalastyle:on throwerror
         }))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
