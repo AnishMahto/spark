@@ -630,6 +630,40 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(result == ExecutionResult.STOPPED, s"The flow that did not write ended as $result.")
   }
 
+  test("a batch write that finishes while its flow is being stopped ends as stopped") {
+    resetGate()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "racing_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
+      )
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val initializedGraph = initializeGraph(updateContext)
+    val planned = new FlowPlanner(initializedGraph, updateContext, _ => Trigger.AvailableNow())
+      .plan(initializedGraph.resolvedFlow(fullyQualifiedIdentifier("racing_mv")))
+      .asInstanceOf[BatchTableWrite]
+    // The stop only marks the flow as stopped, so its write is not canceled and finishes.
+    val execution = new BatchTableWrite(
+      planned.identifier,
+      planned.flow,
+      planned.graph,
+      planned.destination,
+      planned.updateContext,
+      planned.sqlConf) {
+      override def stop(): Unit = stopped.set(true)
+    }
+    execution.executeAsync()
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The write never started.")
+    execution.stop()
+    releaseGate()
+
+    val result = ThreadUtils.awaitResult(execution.getFuture, Duration(60, TimeUnit.SECONDS))
+    val rows = spark.table(fullyQualifiedIdentifier("racing_mv").unquotedString).count()
+    assert(rows == 3L, s"The write did not finish: $rows rows.")
+    assert(result == ExecutionResult.STOPPED, s"The stopped flow ended as $result.")
+  }
+
   test("a stop whose flow cannot be stopped reports FailureStoppingFlow") {
     resetGate()
     val input = newStreamingInput()
