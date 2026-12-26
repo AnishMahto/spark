@@ -49,8 +49,8 @@ class StreamListener(
     // onQueryStarted would not have captured the stream and it will not be in the queries map
     if (!queries.containsKey(event.runId)) return
 
-    val stream = queries.remove(event.runId)
-    env.flowProgressEventLogger.recordCompletion(getFlowFromStreamName(stream.name))
+    // The scheduler records a streaming flow's completion or failure, claiming it first.
+    queries.remove(event.runId)
   }
 
   private def getFlowFromStreamName(streamName: String): ResolvedFlow = {

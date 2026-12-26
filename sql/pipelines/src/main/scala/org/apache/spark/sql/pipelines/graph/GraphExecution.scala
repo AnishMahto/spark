@@ -154,41 +154,37 @@ abstract class GraphExecution(
     env.spark.streams.removeListener(streamListener)
   }
 
-  /** Stops execution of a `FlowExecution`. */
+  /**
+   * Stops a `FlowExecution` whose final event the caller has claimed, and records its STOPPED
+   * event. A failing STOPPED callback is logged, not a failed stop.
+   */
   def stopFlow(pf: FlowExecution): Unit = {
-    if (!pf.isCompleted) {
-      val flow = graphForExecution.resolvedFlow(pf.identifier)
-      try {
-        logInfo(log"Stopping ${MDC(LogKeys.FLOW_NAME, pf.identifier)}")
-        pf.stop()
-      } catch {
-        case e: Throwable =>
-          val message = s"Error stopping flow ${pf.identifier}"
-          logError(message, e)
-          env.flowProgressEventLogger.recordFailed(
-            flow = flow,
-            exception = e,
-            logAsWarn = false,
-            messageOpt = Option(s"Flow '${pf.displayName}' has failed to stop.")
-          )
-          throw e
-      }
-      try {
-        env.flowProgressEventLogger.recordStop(flow)
-      } catch {
-        // The flow has stopped, so a failing STOPPED callback does not make it fail to stop. It is
-        // logged as a failing SKIPPED callback is, and does not change the run's outcome.
-        case e if NonFatal(e) || e.isInstanceOf[InterruptedException] =>
-          logWarning(
-            log"Failed to record that ${MDC(LogKeys.FLOW_NAME, pf.identifier)} was stopped", e)
-      }
-      logInfo(log"Stopped ${MDC(LogKeys.FLOW_NAME, pf.identifier)}")
-    } else {
-      logWarning(
-        log"Flow ${MDC(LogKeys.FLOW_NAME, pf.identifier)} was not stopped because it " +
-        log"was already completed. Exception: ${MDC(LogKeys.EXCEPTION, pf.exception)}"
-      )
+    val flow = graphForExecution.resolvedFlow(pf.identifier)
+    try {
+      logInfo(log"Stopping ${MDC(LogKeys.FLOW_NAME, pf.identifier)}")
+      pf.stop()
+    } catch {
+      case e: Throwable =>
+        val message = s"Error stopping flow ${pf.identifier}"
+        logError(message, e)
+        env.flowProgressEventLogger.recordFailed(
+          flow = flow,
+          exception = e,
+          logAsWarn = false,
+          messageOpt = Option(s"Flow '${pf.displayName}' has failed to stop.")
+        )
+        throw e
     }
+    try {
+      env.flowProgressEventLogger.recordStop(flow)
+    } catch {
+      // The flow has stopped, so a failing STOPPED callback does not make it fail to stop. It is
+      // logged as a failing SKIPPED callback is, and does not change the run's outcome.
+      case e if NonFatal(e) || e.isInstanceOf[InterruptedException] =>
+        logWarning(
+          log"Failed to record that ${MDC(LogKeys.FLOW_NAME, pf.identifier)} was stopped", e)
+    }
+    logInfo(log"Stopped ${MDC(LogKeys.FLOW_NAME, pf.identifier)}")
   }
 
   /**

@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
+import scala.util.Success
 import scala.util.control.NonFatal
 
 import org.apache.spark.internal.{Logging, LogKeys}
@@ -151,13 +152,18 @@ trait FlowExecution {
 
     _future = try {
       Option(
-        executeInternal()
-          // A flow whose write finishes while it is being stopped gets one terminal status.
-          .map(_ => if (stopped.get()) ExecutionResult.STOPPED else ExecutionResult.FINISHED)
-          .recover {
-            case _: Throwable if stopped.get() =>
-              ExecutionResult.STOPPED
+        executeInternal().transform { attempt =>
+          if (isStreaming) {
+            // The scheduler claims a streaming flow's final event, so this result is a status only.
+            if (stopped.get()) Success(ExecutionResult.STOPPED)
+            else attempt.map(_ => ExecutionResult.FINISHED)
+          } else if (claimFinalEvent()) {
+            attempt.map(_ => ExecutionResult.FINISHED)
+          } else {
+            // A stop claimed the final event first, so the write ends as stopped.
+            Success(ExecutionResult.STOPPED)
           }
+        }
       )
     } catch {
       case NonFatal(e) =>
@@ -171,6 +177,14 @@ trait FlowExecution {
 
   /** Whether this `FlowExecution` has been stopped. Set by `FlowExecution.stop()`. */
   protected val stopped: AtomicBoolean = new AtomicBoolean(false)
+
+  /** Set by the first claim of this attempt's final event: a stop, or the flow's own end. */
+  private val finalEventClaimed = new AtomicBoolean(false)
+
+  /**
+   * Claims the final event of this attempt. The first claim wins, and its claimant sends the event.
+   */
+  private[graph] def claimFinalEvent(): Boolean = finalEventClaimed.compareAndSet(false, true)
 }
 
 object FlowExecution {

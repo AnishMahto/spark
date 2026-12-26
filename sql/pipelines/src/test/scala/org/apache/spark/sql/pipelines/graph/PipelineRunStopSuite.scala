@@ -21,11 +21,13 @@ import java.nio.file.Files
 import java.util.concurrent.{CountDownLatch, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
+import scala.concurrent.{Future, Promise}
 import scala.concurrent.duration.Duration
 import scala.util.Try
 
 import org.apache.hadoop.fs.RawLocalFileSystem
 
+import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
@@ -33,7 +35,7 @@ import org.apache.spark.sql.pipelines.common.{FlowStatus, RunState}
 import org.apache.spark.sql.pipelines.logging.{FlowProgress, FlowProgressEventLogger, PipelineEvent,
   RunProgress, StreamListener}
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
-import org.apache.spark.sql.streaming.Trigger
+import org.apache.spark.sql.streaming.{StreamingQueryListener, Trigger}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.util.ThreadUtils
 
@@ -620,6 +622,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val execution = new FlowPlanner(initializedGraph, updateContext, _ => Trigger.AvailableNow())
       .plan(flow)
 
+    assert(execution.claimFinalEvent(), "The stop did not claim the final event.")
     execution.stop()
     execution.executeAsync()
     val result = ThreadUtils.awaitResult(execution.getFuture, Duration(60, TimeUnit.SECONDS))
@@ -628,6 +631,69 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val rows = if (spark.catalog.tableExists(tableName)) spark.table(tableName).count() else 0L
     assert(rows == 0L, s"The write ran after a stop that came before it began: $rows rows.")
     assert(result == ExecutionResult.STOPPED, s"The flow that did not write ended as $result.")
+  }
+
+  test("a batch flow's final event is claimed once, by a stop or by the write's end") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable("settled")
+    }
+    val graph = pipelineDef.toDataflowGraph
+    val context = TestPipelineUpdateContext(spark, graph, storageRoot)
+    val output = graph.output.values.head
+    // The write's result is held here, so each order of the stop and the write's end runs through
+    // the claim, without a hook in a write.
+    Seq(true, false).foreach { stopFirst =>
+      val delivered = Promise[Unit]()
+      val flow = new FlowExecution {
+        override def identifier: TableIdentifier = TableIdentifier("settled")
+        override def getOrigin: QueryOrigin = QueryOrigin()
+        override def isStreaming: Boolean = false
+        override def executeInternal(): Future[Unit] = delivered.future
+        override def destination: Output = output
+        override def updateContext: PipelineUpdateContext = context
+      }
+      flow.executeAsync()
+      val timeout = Duration(10, TimeUnit.SECONDS)
+      if (stopFirst) {
+        assert(flow.claimFinalEvent(), "A stop before the write's end did not claim the event.")
+        delivered.success(())
+        assert(ThreadUtils.awaitResult(flow.getFuture, timeout) == ExecutionResult.STOPPED)
+      } else {
+        delivered.success(())
+        assert(ThreadUtils.awaitResult(flow.getFuture, timeout) == ExecutionResult.FINISHED)
+        assert(!flow.claimFinalEvent(), "A stop after the write's end claimed the event.")
+      }
+    }
+  }
+
+  test("a stopped streaming query reports STOPPED, and its termination reports nothing more") {
+    resetGate()
+    val input = newStreamingInput()
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "stopped_stream").toDataflowGraph,
+      storageRoot)
+    // Listeners run in registration order, so this one runs after the pipeline's listener.
+    val terminated = new CountDownLatch(1)
+    val listener = new StreamingQueryListener {
+      override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = {}
+      override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent): Unit = {}
+      override def onQueryTerminated(event: StreamingQueryListener.QueryTerminatedEvent): Unit =
+        terminated.countDown()
+    }
+    spark.streams.addListener(listener)
+    try {
+      updateContext.pipelineExecution.startPipeline()
+      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+      updateContext.pipelineExecution.stopPipeline()
+      assert(terminated.await(60, TimeUnit.SECONDS), "The stream's termination never arrived.")
+
+      val statuses = flowStatuses(updateContext)
+      assert(statuses.count(_ == FlowStatus.STOPPED) == 1, s"The flow ended as $statuses.")
+      assert(!statuses.contains(FlowStatus.COMPLETED), s"The flow reported COMPLETED: $statuses.")
+    } finally {
+      spark.streams.removeListener(listener)
+    }
   }
 
   test("a batch write that finishes while its flow is being stopped ends as stopped") {
@@ -643,7 +709,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val planned = new FlowPlanner(initializedGraph, updateContext, _ => Trigger.AvailableNow())
       .plan(initializedGraph.resolvedFlow(fullyQualifiedIdentifier("racing_mv")))
       .asInstanceOf[BatchTableWrite]
-    // The stop only marks the flow as stopped, so its write is not canceled and finishes.
+    // The stop claims the final event, as stopFlow does, and only marks the flow as stopped, so
+    // its write is not canceled and finishes.
     val execution = new BatchTableWrite(
       planned.identifier,
       planned.flow,
@@ -651,7 +718,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       planned.destination,
       planned.updateContext,
       planned.sqlConf) {
-      override def stop(): Unit = stopped.set(true)
+      override def stop(): Unit = {
+        assert(claimFinalEvent(), "The stop did not claim the final event.")
+        stopped.set(true)
+      }
     }
     execution.executeAsync()
     assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The write never started.")
@@ -711,7 +781,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       updateContext,
       onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
       override def stopFlow(pf: FlowExecution): Unit = {
-        // The flow finishes on its own after the stop was requested, before its own stop.
+        // The flow finishes on its own after the stop was requested, before its own stop. The stop
+        // claimed the flow's final event first, so the write's end does not finish the flow.
         releaseGate()
         resultBeforeStop =
           Option(ThreadUtils.awaitResult(pf.getFuture, Duration(60, TimeUnit.SECONDS)))
@@ -722,7 +793,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The write never started.")
     graphExecution.stop()
     assert(
-      resultBeforeStop.contains(ExecutionResult.FINISHED),
+      resultBeforeStop.contains(ExecutionResult.STOPPED),
       s"Before its stop, the flow ended as $resultBeforeStop.")
     assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
   }

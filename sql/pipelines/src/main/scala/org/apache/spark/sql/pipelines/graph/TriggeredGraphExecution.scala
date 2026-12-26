@@ -211,6 +211,8 @@ class TriggeredGraphExecution(
       flowsWithState(StreamState.RUNNING).foreach { flowIdentifier =>
         flowExecutions(flowIdentifier) match {
           case f if !f.isCompleted => // Nothing to be done; let this stream continue.
+          // A streaming flow's final event is claimed here, so a stop that claimed it first wins.
+          case f if f.isStreaming && !f.claimFinalEvent() => recordStoppedFlow(flowIdentifier)
           case f if f.isCompleted && f.exception.isEmpty =>
             recordSuccess(flowIdentifier)
           case f =>
@@ -320,10 +322,21 @@ class TriggeredGraphExecution(
       concurrencyLimit.release()
       pipelineState.put(flowIdentifier, StreamState.SUCCESSFUL)
     }
+    // A batch flow's completion is recorded by its execution.
+    val flow = graphForExecution.resolvedFlow(flowIdentifier)
+    if (flow.df.isStreaming) env.flowProgressEventLogger.recordCompletion(flow)
     logInfo(
       log"Flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)} has COMPLETED " +
       log"in TriggeredFlowExecution."
     )
+  }
+
+  /** Releases the permit of a streaming flow that a stop claimed first; the stop records it. */
+  private def recordStoppedFlow(flowIdentifier: TableIdentifier): Unit = {
+    concurrencyLimit.synchronized {
+      concurrencyLimit.release()
+      pipelineState.put(flowIdentifier, StreamState.CANCELED)
+    }
   }
 
   /**
@@ -437,10 +450,14 @@ class TriggeredGraphExecution(
       flowsWithState(StreamState.RUNNING).toSeq.map { flowName =>
         stopPool.submit(new Callable[Option[TableIdentifier]] {
           override def call(): Option[TableIdentifier] = {
-            pipelineState.put(flowName, StreamState.CANCELED)
             flowExecutions.get(flowName).flatMap { f =>
               try {
-                stopFlow(f)
+                // The stop claims the flow's final event before it stops the flow, so a flow it
+                // stops never reports COMPLETED. A flow that has already ended is left alone.
+                if (!f.isCompleted && f.claimFinalEvent()) {
+                  pipelineState.put(flowName, StreamState.CANCELED)
+                  stopFlow(f)
+                }
                 None
               } catch {
                 case e if NonFatal(e) || e.isInstanceOf[InterruptedException] => Some(f.identifier)
