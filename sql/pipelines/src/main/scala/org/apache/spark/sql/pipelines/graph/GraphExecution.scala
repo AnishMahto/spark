@@ -16,7 +16,7 @@
  */
 
 package org.apache.spark.sql.pipelines.graph
-import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
 
 import scala.concurrent.ExecutionContext
 import scala.jdk.CollectionConverters._
@@ -89,6 +89,7 @@ abstract class GraphExecution(
       env.flowProgressEventLogger.recordStart(flowExecution)
 
       flowExecution.executeAsync()
+      expectFinalEvent()
       flowExecutions.put(flow.identifier, flowExecution)
       implicit val ec: ExecutionContext = flowExecution.executionContext
 
@@ -106,6 +107,7 @@ abstract class GraphExecution(
               1 + maxRetryAttemptsForFlow(flow.identifier)
             }
           )
+          finalEventHanded(flowExecution)
         case Success(ExecutionResult.STOPPED) =>
         // [[GraphExecution.stopFlow]] records the STOPPED event, so this result needs no event.
         case Success(ExecutionResult.FINISHED) if !flowExecution.isStreaming =>
@@ -116,6 +118,7 @@ abstract class GraphExecution(
             flowToNumSuccess.getOrElse(flow.identifier, 0L) + 1L
           )
           env.flowProgressEventLogger.recordCompletion(flow)
+          finalEventHanded(flowExecution)
         case _ => // Handled by StreamListener
       }
       Option(flowExecution)
@@ -157,6 +160,47 @@ abstract class GraphExecution(
     env.spark.streams.removeListener(streamListener)
   }
 
+  /** Started attempts whose final event has not been handed to the event callback yet. */
+  private var pendingFinalEvents = 0
+  private val pendingFinalEventsLock = new Object
+
+  /** Counts a started attempt whose final event is still to be handed over. */
+  private def expectFinalEvent(): Unit = pendingFinalEventsLock.synchronized {
+    pendingFinalEvents += 1
+  }
+
+  /** Records that an attempt's final event has been handed to the event callback. */
+  private[graph] def finalEventHanded(pf: FlowExecution): Unit = {
+    if (pf.markFinalEventHanded()) {
+      pendingFinalEventsLock.synchronized {
+        pendingFinalEvents -= 1
+        pendingFinalEventsLock.notifyAll()
+      }
+    }
+  }
+
+  /**
+   * Waits up to `timeoutMs` for the final events of started attempts to be handed to the event
+   * callback. Not a guarantee: an event may still be delivered after the wait.
+   */
+  private[graph] def awaitFinalEvents(timeoutMs: Long): Unit = {
+    val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    try {
+      pendingFinalEventsLock.synchronized {
+        while (pendingFinalEvents > 0 && System.nanoTime() < deadlineNanos) {
+          val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
+          pendingFinalEventsLock.wait(math.max(remainingMs, 1L))
+        }
+      }
+    } catch {
+      case _: InterruptedException => Thread.currentThread().interrupt()
+    }
+    val pending = pendingFinalEventsLock.synchronized(pendingFinalEvents)
+    if (pending > 0) {
+      logWarning(s"$pending flow final event(s) were not handed over within $timeoutMs ms.")
+    }
+  }
+
   /**
    * Stops a `FlowExecution` whose final event the caller has claimed, and records its STOPPED
    * event. A failing STOPPED callback is logged, not a failed stop.
@@ -176,6 +220,7 @@ abstract class GraphExecution(
           logAsWarn = false,
           messageOpt = Option(s"Flow '${pf.displayName}' has failed to stop.")
         )
+        finalEventHanded(pf)
         throw e
     }
     try {
@@ -187,6 +232,7 @@ abstract class GraphExecution(
         logWarning(
           log"Failed to record that ${MDC(LogKeys.FLOW_NAME, pf.identifier)} was stopped", e)
     }
+    finalEventHanded(pf)
     logInfo(log"Stopped ${MDC(LogKeys.FLOW_NAME, pf.identifier)}")
   }
 

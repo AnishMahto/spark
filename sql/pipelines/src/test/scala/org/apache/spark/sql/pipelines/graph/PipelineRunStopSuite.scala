@@ -699,6 +699,112 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("an ordinary run returns once its last flow's final event is handed over") {
+    val completedEntered = new CountDownLatch(1)
+    val releaseCompleted = new CountDownLatch(1)
+    @volatile var handedOver = false
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView("held_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.COMPLETED)) {
+          completedEntered.countDown()
+          releaseCompleted.await()
+          handedOver = true
+        }
+      }
+    }
+    // Holds the completion event briefly, which is less than the grace period.
+    new Thread(() => {
+      completedEntered.await()
+      Thread.sleep(1000)
+      releaseCompleted.countDown()
+    }).start()
+    updateContext.pipelineExecution.runPipeline()
+    assert(handedOver, "runPipeline returned before the final event was handed over.")
+  }
+
+  test("a run stopped as a flow finishes returns once that flow's final event is handed over") {
+    resetGate()
+    val completedEntered = new CountDownLatch(1)
+    val releaseCompleted = new CountDownLatch(1)
+    @volatile var handedOver = false
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "finishing_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
+      )
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.COMPLETED)) {
+          completedEntered.countDown()
+          releaseCompleted.await()
+          handedOver = true
+        }
+      }
+    }
+    val runner = new Thread(() => updateContext.pipelineExecution.runPipeline())
+    runner.start()
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The write never started.")
+    releaseGate()
+    assert(completedEntered.await(60, TimeUnit.SECONDS), "The completion was never recorded.")
+    new Thread(() => {
+      Thread.sleep(1000)
+      releaseCompleted.countDown()
+    }).start()
+    updateContext.pipelineExecution.stopPipeline()
+    runner.join(60000)
+    assert(!runner.isAlive, "runPipeline did not return.")
+    assert(handedOver, "runPipeline returned before the final event was handed over.")
+    val terminal = runStates(updateContext)
+    assert(terminal.length == 1, s"The run reported $terminal.")
+  }
+
+  test("a run returns at the bound when a final event is held past it") {
+    val completedEntered = new CountDownLatch(1)
+    val releaseCompleted = new CountDownLatch(1)
+    @volatile var handedOver = false
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "held_past_bound_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value")))
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.COMPLETED)) {
+          completedEntered.countDown()
+          releaseCompleted.await()
+          handedOver = true
+        }
+      }
+    }
+    val started = System.nanoTime()
+    try {
+      updateContext.pipelineExecution.runPipeline()
+      val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started)
+      assert(!handedOver, "The held final event was handed over before runPipeline returned.")
+      assert(
+        elapsedMs >= PipelineExecution.FinalEventGracePeriodMs,
+        s"runPipeline returned after $elapsedMs ms, before the grace period.")
+    } finally {
+      releaseCompleted.countDown()
+    }
+  }
+
   test("a batch write that finishes while its flow is being stopped ends as stopped") {
     resetGate()
     val pipelineDef = new TestGraphRegistrationContext(spark) {

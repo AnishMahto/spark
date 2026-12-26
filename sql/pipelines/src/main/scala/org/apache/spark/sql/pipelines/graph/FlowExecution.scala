@@ -188,6 +188,11 @@ trait FlowExecution {
 
   /** Whether the final event of this attempt has been claimed. */
   private[graph] def hasClaimedFinalEvent: Boolean = finalEventClaimed.get
+
+  private val finalEventHanded = new AtomicBoolean(false)
+
+  /** Marks this attempt's final event as handed to the event callback, once. */
+  private[graph] def markFinalEventHanded(): Boolean = finalEventHanded.compareAndSet(false, true)
 }
 
 object FlowExecution {

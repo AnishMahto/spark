@@ -217,6 +217,7 @@ class TriggeredGraphExecution(
             recordSuccess(flowIdentifier)
           case f =>
             recordFailed(flowIdentifier = flowIdentifier, e = f.exception.get)
+            if (f.isStreaming) finalEventHanded(f)
         }
       }
 
@@ -324,7 +325,10 @@ class TriggeredGraphExecution(
     }
     // A batch flow's completion is recorded by its execution.
     val flow = graphForExecution.resolvedFlow(flowIdentifier)
-    if (flow.df.isStreaming) env.flowProgressEventLogger.recordCompletion(flow)
+    if (flow.df.isStreaming) {
+      env.flowProgressEventLogger.recordCompletion(flow)
+      finalEventHanded(flowExecutions(flowIdentifier))
+    }
     logInfo(
       log"Flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)} has COMPLETED " +
       log"in TriggeredFlowExecution."

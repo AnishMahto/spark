@@ -104,6 +104,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
         graphExecution.foreach(_.awaitCompletionUninterruptibly())
       case e: Throwable => finishRun(failedEvent(e))
     } finally leaveRun()
+    graphExecution.foreach(_.awaitFinalEvents(FinalEventGracePeriodMs))
     callbackFailure.foreach(throw _)
   }
 
@@ -350,6 +351,12 @@ class PipelineExecution(context: PipelineUpdateContext) {
 }
 
 object PipelineExecution {
+
+  /**
+   * How long a run's caller waits, after the run has reported, for flows' final events to be
+   * handed over. Events still being delivered after this may not reach the caller's stream.
+   */
+  private[graph] val FinalEventGracePeriodMs: Long = 5000L
 
   /** The interrupts in the cause chains of `throwables`. */
   private[graph] def interruptsIn(throwables: Seq[Throwable]): Seq[Throwable] = {
