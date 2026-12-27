@@ -1239,34 +1239,6 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       "A run whose stop timed out stayed cached after its wait had ended.")
   }
 
-  test("A removal from a run's own callback removes the run without waiting for it") {
-    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
-    sessionHolder.initializeSession()
-    val storageRoot =
-      "file://" + Files.createTempDirectory("callback-removal-storage").toFile.getPath
-    val graphId = "callback_graph"
-    val completionSeen = new AtomicBoolean(false)
-    val removedInCallback = new AtomicBoolean(false)
-    val context = new PipelineUpdateContextImpl(
-      batchGraph("callback_table", () => spark.range(1).logicalPlan),
-      (e: PipelineEvent) => {
-        if (e.details == RunProgress(RunState.COMPLETED) && !completionSeen.getAndSet(true)) {
-          // The callback cannot wait for the run's own report, so the removal only requests the
-          // stop, and then removes the run.
-          sessionHolder.removeAllPipelineExecutions()
-          removedInCallback.set(sessionHolder.getPipelineExecution(graphId).isEmpty)
-        }
-      },
-      storageRoot = storageRoot)
-    sessionHolder.cachePipelineExecution(graphId, context)
-
-    context.pipelineExecution.runPipeline()
-
-    assert(completionSeen.get(), "The run never reported its completion.")
-    assert(
-      removedInCallback.get(),
-      "A removal from the run's own callback did not remove the run.")
-  }
 }
 
 /** Holds a running batch flow's UDF, so a test can close a session while the run executes. */

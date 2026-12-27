@@ -39,7 +39,7 @@ import org.apache.spark.util.Utils
  *
  * A run is single use. It passes through the stages of an update and reports exactly one
  * terminal event, except that a dry run which fails to resolve throws to its caller and reports
- * none, as it did before. A stop is checked when each stage starts, and a pending interrupt of the
+ * none. A stop is checked when each stage starts, and a pending interrupt of the
  * caller counts as a stop. A stop from another thread then waits for `doneSignal`.
  *
  * @param context The context for this pipeline update.
@@ -55,9 +55,6 @@ class PipelineExecution(context: PipelineUpdateContext) {
   /** Guards `lifecycle` and the publication of `graphExecution`. Never held while waiting. */
   private val lock = new Object
   private var lifecycle: Lifecycle = NotStarted
-
-  /** The thread that runs the stages, which also reports the terminal event they decide. */
-  @volatile private var callerThread: Thread = null
 
   @volatile private var callbackFailure: Option[Throwable] = None
 
@@ -84,7 +81,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
       case e: Throwable =>
         finishRun(failedEvent(e))
         throw e
-    } finally leaveRun()
+    }
   }
 
   /**
@@ -103,7 +100,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
         graphExecution.foreach(_.awaitCompletionUninterruptibly())
         Thread.currentThread().interrupt()
       case e: Throwable => finishRun(failedEvent(e))
-    } finally leaveRun()
+    }
     callbackFailure.foreach(throw _)
   }
 
@@ -119,7 +116,6 @@ class PipelineExecution(context: PipelineUpdateContext) {
     } finally {
       lock.synchronized { lifecycle = Done }
       doneSignal.countDown()
-      leaveRun()
     }
     callbackFailure.foreach(throw _)
   }
@@ -209,7 +205,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
 
   /**
    * Stops the pipeline execution, waiting up to the termination timeout for the run to report its
-   * outcome. From the run's own threads or a flow event callback, this only requests the stop. A
+   * outcome. Not called from the run's own event callbacks, since the report waits for them. A
    * timeout bounds graceful termination: once it runs out, the operation that timed out reports its
    * own failure, and the owner's teardown still cleans up as much as it reasonably can.
    */
@@ -221,11 +217,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
       requestStop()
       (graphExecution, active)
     }
-    // Inside a run call, the caller's thread runs the stages or reports their failure, so it must
-    // not wait for that.
-    val mayWait = (Thread.currentThread() ne callerThread) &&
-      !Thread.holdsLock(context.flowProgressEventLogger)
-    if (wasActive && mayWait) {
+    if (wasActive) {
       graph match {
         case Some(g) => g.awaitStopped()
         case None => TriggeredGraphExecution.awaitDone(doneSignal, timeoutMs)
@@ -242,12 +234,6 @@ class PipelineExecution(context: PipelineUpdateContext) {
       throw new IllegalStateException("A pipeline execution runs at most once.")
     }
     lifecycle = Initializing
-    callerThread = Thread.currentThread()
-  }
-
-  /** The caller's thread is the run's own thread only while it is inside a run call. */
-  private def leaveRun(): Unit = {
-    callerThread = null
   }
 
   /**
@@ -311,7 +297,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
       val deferred = !check && Thread.interrupted()
       try Some(body) catch {
         case e: Throwable if deferred || interruptedBy(e) =>
-          // The interrupt stays with the caller, as it did before the run started.
+          // The interrupt stays with the caller.
           Thread.currentThread().interrupt()
           cancel()
           None

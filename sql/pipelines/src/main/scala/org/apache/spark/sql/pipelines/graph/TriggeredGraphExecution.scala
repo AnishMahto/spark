@@ -147,8 +147,7 @@ class TriggeredGraphExecution(
             // A fatal error from the wind-down has reported the run already. Winding down again
             // would find no running flows and clear the flows that failed to stop.
             if (reportedOutcome.isEmpty) {
-              // A fatal error fails the run whatever stop was requested, as the wind-down's fatal
-              // branch does. A stop requested from a flow's callback does not make it CANCELED.
+              // A fatal error fails the run whatever stop was requested.
               val stopped = stopRequested && !Utils.isFatalError(e)
               windDownAndReport(if (stopped) RunCanceled() else UnexpectedRunFailure())
             }
@@ -229,8 +228,7 @@ class TriggeredGraphExecution(
 
     while (!stopRequested && !allFlowsDone) {
       // The scheduling thread records the final event of each flow whose execution has ended. A
-      // stop requested by an event callback leaves the rest to the wind-down, which stops the
-      // running flows before it records them.
+      // stop requested meanwhile leaves the rest to the wind-down.
       flowsWithState(StreamState.RUNNING).foreach { flowIdentifier =>
         // Nothing to be done for a flow still running; let its stream or write continue.
         if (!stopRequested && flowExecutions(flowIdentifier).isCompleted) {
@@ -284,7 +282,7 @@ class TriggeredGraphExecution(
         val flowIdentifier = flow.identifier
         logInfo(log"Starting flow ${MDC(LogKeys.FLOW_NAME, flow.identifier)}")
         env.flowProgressEventLogger.recordPlanningForBatchFlow(flow)
-        // The planning event's callback can stop the run.
+        // A stop that arrives during the planning event, from any thread, must start no flow.
         if (stopRequested) {
           concurrencyLimit.release()
           return
@@ -442,7 +440,7 @@ class TriggeredGraphExecution(
    * Record the specified flow as skipped. This is no-op if the flow is excluded in the refresh
    * selection, or was already skipped by an earlier upstream failure. Once a stop is requested, it
    * is also a no-op, so that the wind-down skips the queued flow with the stop's reason. The stop
-   * is checked for each flow, since a callback for an earlier flow can request it.
+   * can arrive at any point of the loop, so it is checked for each flow.
    */
   private def recordSkippedIfSelected(flowIdentifier: TableIdentifier): Unit = {
     val state = pipelineState(flowIdentifier)
@@ -577,9 +575,8 @@ class TriggeredGraphExecution(
   }
 
   /**
-   * Stops the run and waits up to the termination timeout for the run to report its outcome. On
-   * the control thread, or in a flow event callback, which holds the event logger that the control
-   * thread needs to stop the flows, this only requests the stop.
+   * Stops the run and waits up to the termination timeout for the run to report its outcome.
+   * Not called from the run's own threads, which the report waits for.
    */
   override def stop(): Unit = {
     // Read before the stop is requested, so a run that ends during this call is still waited for.
@@ -590,21 +587,16 @@ class TriggeredGraphExecution(
 
   /**
    * Waits for the report of a stop that found the run active, then rethrows a flow that failed to
-   * stop. The control thread and a flow event callback only request the stop, since they hold up
-   * the report.
+   * stop.
    */
   private[graph] def awaitStopped(): Unit = {
-    if (!onControlThread && !Thread.holdsLock(env.flowProgressEventLogger)) {
-      TriggeredGraphExecution.awaitDone(
-        doneSignal,
-        env.spark.sessionState.conf.timeoutMsForTerminationJoinAndLock)
-      if (flowsFailedToStop.nonEmpty) {
-        throw RunTerminationException(FailureStoppingFlow(flowsFailedToStop))
-      }
+    TriggeredGraphExecution.awaitDone(
+      doneSignal,
+      env.spark.sessionState.conf.timeoutMsForTerminationJoinAndLock)
+    if (flowsFailedToStop.nonEmpty) {
+      throw RunTerminationException(FailureStoppingFlow(flowsFailedToStop))
     }
   }
-
-  private def onControlThread: Boolean = topologicalExecutionThread.contains(Thread.currentThread())
 
   override def getRunTerminationReason: RunTerminationReason = {
     if (reportedOutcome.nonEmpty) {

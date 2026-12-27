@@ -407,14 +407,13 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       return
     }
 
-    // Each cached run is asked to stop, and each stop is waited for, before the cleanup below,
-    // which can block, so that no run is left to start its flows or to use what the cleanup tears
-    // down. A run stays cached until the wait for it ends, so a removal that is still stopping it
-    // is waited for here as well. Waits up to the termination timeout for each run; a run whose
-    // stop fails or times out is logged, and the cleanup proceeds. A timeout bounds graceful
-    // termination: once it runs out, the operation that timed out reports its own failure, and the
-    // owner's teardown still cleans up as much as it reasonably can. An interrupt of this thread
-    // ends the wait, and the interrupt is kept.
+    // Each cached run is stopped and waited for before the cleanup below, which can block, so that
+    // no run starts flows or uses what the cleanup tears down. A run stays cached until its wait
+    // ends, so a removal that is still stopping it is waited for here too. A run whose stop fails
+    // is logged, and the cleanup proceeds. A timeout bounds graceful termination: once it runs out,
+    // the operation that timed out reports its own failure, and the owner's teardown still cleans
+    // up as much as it reasonably can. An interrupt of this thread ends the wait, and the interrupt
+    // is kept.
     stopCachedPipelineExecutions()
     // The cleanup below must not see an interrupt of this thread, which would cut it short. The
     // interrupt is restored once the cleanup is done, so the cleanup carries on in full.
@@ -608,13 +607,13 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
 
   /**
    * Waits for each run's stop in turn, so that cleanup does not start while a run is still
-   * stopping. Once the wait for a run ends, whatever its outcome, the run is removed from the
-   * cache: a stop that timed out, or one requested from the run's own callback, can return while
-   * the run still runs. An interrupt of the calling thread ends the wait for the remaining runs,
-   * which are removed without a wait, and the interrupt is kept. Each run's wait is bounded on
-   * its own, so the waits for several runs can add up. A timeout bounds graceful termination:
-   * once it runs out, the operation that timed out reports its own failure, and the owner's
-   * teardown still cleans up as much as it reasonably can.
+   * stopping. The run is removed from the cache once its wait ends, whatever the outcome, since
+   * a stop that timed out can return while the run still runs. An interrupt of the calling
+   * thread ends the wait for the remaining runs, which are removed without a wait, and the
+   * interrupt is kept. Each run's wait is bounded on its own, so the waits for several runs can
+   * add up. A timeout bounds graceful termination: once it runs out, the operation that timed
+   * out reports its own failure, and the owner's teardown still cleans up as much as it
+   * reasonably can.
    */
   private def awaitPipelineStops(runs: Seq[(String, PipelineUpdateContext)]): Unit = {
     val pending = runs.iterator
