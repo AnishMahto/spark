@@ -157,14 +157,21 @@ class PipelineEventSender(
     if (isShutdown.compareAndSet(false, true)) {
       // Request a shutdown of the executor which waits for all tasks to complete
       executor.shutdown()
-      // Blocks until all tasks have completed execution after a shutdown request,
-      // disregard the timeout since we want all events to be processed
-      if (!executor.awaitTermination(Long.MaxValue, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-        logError(
-          log"Pipeline event sender for session " +
-            log"${MDC(LogKeys.SESSION_ID, sessionHolder.sessionId)} failed to terminate")
-        executor.shutdownNow()
+      // Blocks until all tasks have completed execution after a shutdown request, with no timeout,
+      // since we want all events to be processed. An interrupt of the caller does not end the wait,
+      // since the request must not end before its queued events are sent, and it is restored after.
+      var interrupted = false
+      var terminated = false
+      while (!terminated) {
+        try {
+          terminated = executor.awaitTermination(
+            Long.MaxValue,
+            java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch {
+          case _: InterruptedException => interrupted = true
+        }
       }
+      if (interrupted) Thread.currentThread().interrupt()
       // Summarize total drops at shutdown so drops suppressed by the throttle window are still
       // surfaced.
       val totalDropped = droppedEventCount.get()
