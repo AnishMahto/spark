@@ -87,9 +87,10 @@ trait FlowExecution {
   def getOrigin: QueryOrigin
 
   /**
-   * Returns true if and only if this `FlowExecution` has been completed with
-   * either success or an exception. The write's own result is read, since the status future
-   * completes only after its transform runs.
+   * Returns true if and only if this `FlowExecution` has been completed with either success or an
+   * exception. For a stream, that is when its query has terminated, which Spark signals after the
+   * query's teardown, so a retry never starts while the query still holds its name or checkpoint.
+   * The status future completes later, after its transform runs.
    */
   def isCompleted: Boolean = _attempt.exists(_.isCompleted)
 
@@ -217,15 +218,6 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
   protected def startStream(): StreamingQuery
 
   @volatile private var _streamingQuery: Option[StreamingQuery] = None
-
-  /**
-   * A stream has ended once its query has left the streams registry, which releases the query's
-   * name for a retry. `isActive` turns false earlier, and the status future completes later.
-   */
-  override def isCompleted: Boolean =
-    _streamingQuery.exists(query => spark.streams.get(query.id) == null)
-
-  override def exception: Option[Throwable] = _streamingQuery.flatMap(_.exception)
 
   /** Stops the stream, waiting for it up to the termination timeout. */
   override def stop(): Unit = {

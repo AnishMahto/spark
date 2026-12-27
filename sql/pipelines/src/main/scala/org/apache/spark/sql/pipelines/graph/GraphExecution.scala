@@ -58,31 +58,23 @@ abstract class GraphExecution(
    * Plans the logical `ResolvedFlow` into a `FlowExecution` and then starts executing it.
    * Implementation note: Thread safe
    *
+   * A failure to start is thrown to the caller, which records it once.
+   *
    * @return None if the flow planner decided that there is no actual update required here.
    *         Otherwise returns the corresponding physical flow.
    */
   def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
-    try {
-      val flowExecution = flowPlanner.plan(
-        flow = graphForExecution.resolvedFlow(flow.identifier)
-      )
+    val flowExecution = flowPlanner.plan(
+      flow = graphForExecution.resolvedFlow(flow.identifier)
+    )
 
-      env.flowProgressEventLogger.recordStart(flowExecution)
+    env.flowProgressEventLogger.recordStart(flowExecution)
 
-      // Registered before the attempt starts, so the stream listener's gate follows the attempt
-      // whose query starts, including the attempt that retries a failed flow.
-      flowExecutions.put(flow.identifier, flowExecution)
-      flowExecution.executeAsync()
-      Option(flowExecution)
-    } catch {
-      // The scheduling thread records the failure of a flow that fails to start, once.
-      case ex: Throwable =>
-        logError(
-          log"Unhandled exception while starting flow:${MDC(LogKeys.FLOW_NAME, flow.displayName)}",
-          ex
-        )
-        throw ex
-    }
+    // Registered before the attempt starts, so the stream listener's gate follows the attempt
+    // whose query starts, including the attempt that retries a failed flow.
+    flowExecutions.put(flow.identifier, flowExecution)
+    flowExecution.executeAsync()
+    Option(flowExecution)
   }
 
   /**

@@ -119,15 +119,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   private def releaseGate(): Unit = PipelineRunStopSuite.gate.countDown()
 
   /**
-   * Returns the query as a proxy that changes only the calls it is asked to. `awaitTermination`
-   * waits for the gate first, and `isActive` reports `reportedActive` when it is set. The query
-   * runs and ends on its own, so a test can hold a stream's status future after its query has
-   * ended, or report a query that is still registered as inactive.
+   * Returns the query as a proxy that holds its `awaitTermination` until the gate is released, and
+   * otherwise delegates every call. The query runs and ends on its own, so a test can hold a
+   * stream's attempt after its query has left the registry, which is how a teardown that has not
+   * finished looks to the attempt.
    */
   private def queryWithFakes(
       query: StreamingQuery,
-      awaitTerminationGate: Option[CountDownLatch] = None,
-      reportedActive: Option[Boolean] = None): StreamingQuery = {
+      awaitTerminationGate: Option[CountDownLatch] = None): StreamingQuery = {
     val handler = new InvocationHandler {
       override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
         if (method.getName == "awaitTermination" && method.getParameterCount == 0) {
@@ -135,12 +134,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
             assert(gate.await(60, TimeUnit.SECONDS), "The awaitTermination was never released.")
           }
         }
-        reportedActive match {
-          case Some(active) if method.getName == "isActive" => java.lang.Boolean.valueOf(active)
-          case _ =>
-            try method.invoke(query, Option(args).getOrElse(Array.empty[AnyRef]): _*)
-            catch { case e: InvocationTargetException => throw e.getCause }
-        }
+        try method.invoke(query, Option(args).getOrElse(Array.empty[AnyRef]): _*)
+        catch { case e: InvocationTargetException => throw e.getCause }
       }
     }
     val queryClass = classOf[StreamingQuery]
@@ -880,7 +875,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     graphExecution.stop()
   }
 
-  test("a stream whose query has ended is classified before its awaitTermination returns") {
+  test("a stream is not ended while its teardown is held after it left the registry") {
     val input = newStreamingInput()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(
@@ -897,47 +892,24 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     PipelineRunStopSuite.failTasks = true
     try {
       execution.executeAsync()
-      // The query fails while its awaitTermination is held, so the status future is still pending.
+      // The query fails and leaves the registry, while its awaitTermination is held. The held call
+      // stands in for a teardown that has not finished.
       eventually(timeout(Span(60, Seconds))) {
-        assert(execution.getStreamingQuery.exception.isDefined, "The query did not fail.")
+        val query = execution.getStreamingQuery
+        assert(query.exception.isDefined, "The query did not fail.")
+        assert(spark.streams.get(query.id) == null, "The query is still registered.")
       }
-      assert(execution.isCompleted, "The stream was not classified as ended once its query failed.")
-      assert(execution.exception.isDefined, "The stream's failure was not recorded.")
+      assert(!execution.isCompleted, "The stream was classified as ended during its teardown.")
     } finally {
       awaitReleased.countDown()
       PipelineRunStopSuite.failTasks = false
     }
-  }
-
-  test("a registered query has not ended, even if it reports inactive") {
-    resetGate()
-    val input = newStreamingInput()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(
-        "registered_stream",
-        query = Option(dfFlowFunc(input.toDF().filter(blockingUdf(col("value"))))))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val execution = streamWriteOf(
-      updateContext,
-      "registered_stream",
-      Trigger.ProcessingTime(1000L),
-      query => queryWithFakes(query, reportedActive = Some(false)))
-    try {
-      execution.executeAsync()
-      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
-      // The query is still registered, so its name is held and the stream has not ended.
+    eventually(timeout(Span(60, Seconds))) {
       assert(
-        !execution.isCompleted,
-        "The stream was classified as ended while its query was registered.")
-      releaseGate()
-      execution.stop()
-      eventually(timeout(Span(60, Seconds))) {
-        assert(execution.isCompleted, "The stream did not end once its query was stopped.")
-      }
-    } finally {
-      releaseGate()
+        execution.isCompleted,
+        "The stream was not classified as ended once its teardown ended.")
     }
+    assert(execution.exception.isDefined, "The stream's failure was not recorded.")
   }
 
   test("a table setup that throws after a pending reset interrupt ends the run as CANCELED") {
@@ -1455,6 +1427,56 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       .map(_.message)
     assert(
       skipMessages.size == 1 && skipMessages.head.endsWith("SKIPPED because the run was stopped."),
+      s"The skip events were $skipMessages.")
+  }
+
+  test("a stop from a skip callback leaves the other dependents with the stop's reason") {
+    // The UDF fails when the flow runs, so both dependents are queued, and the failure skips them.
+    val failingUdf = udf { (value: Long) =>
+      if (value >= 0) throw new RuntimeException("The upstream failed.")
+      value
+    }
+    @volatile var stoppable: Option[TriggeredGraphExecution] = None
+    @volatile var stopRequested = false
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "skip_failed_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").select(failingUdf(col("value")))))
+      registerMaterializedView("skip_dependent_a", query = readFlowFunc("skip_failed_mv"))
+      registerMaterializedView("skip_dependent_b", query = readFlowFunc("skip_failed_mv"))
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        // The first skip is recorded during the walk over the dependents. Its stop must reach the
+        // dependents that the walk has not reached yet. Only the first skip requests it, so the
+        // skips of the stop itself do not.
+        if (event.details == FlowProgress(FlowStatus.SKIPPED) && !stopRequested) {
+          stopRequested = true
+          stoppable.foreach(_.stop())
+        }
+      }
+    }
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    withSQLConf(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
+      val graphExecution = new TriggeredGraphExecution(
+        initializeGraph(updateContext),
+        updateContext,
+        onCompletion = reason => terminalReasons = terminalReasons :+ reason)
+      stoppable = Some(graphExecution)
+      graphExecution.start()
+      graphExecution.awaitCompletion()
+    }
+    assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+    val skipMessages = updateContext.eventBuffer.getEvents
+      .filter(_.details == FlowProgress(FlowStatus.SKIPPED))
+      .map(_.message)
+    assert(
+      skipMessages.count(_.contains("SKIPPED due to upstream failure(s)")) == 1 &&
+        skipMessages.count(_.endsWith("SKIPPED because the run was stopped.")) == 1,
       s"The skip events were $skipMessages.")
   }
 

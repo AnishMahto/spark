@@ -415,9 +415,8 @@ class TriggeredGraphExecution(
     }
 
     // Don't skip downstream outputs yet if this flow still has retries left and didn't fail
-    // fatally. A requested stop skips the queued downstream flows with its own reason, so it does
-    // not skip them here either.
-    if (!stopRequested && !flowsQueuedForRetry().contains(flowIdentifier)) {
+    // fatally.
+    if (!flowsQueuedForRetry().contains(flowIdentifier)) {
       graphForExecution
         .downstreamFlows(flowIdentifier)
         .intersect(graphForExecution.materializedFlowIdentifiers)
@@ -427,11 +426,13 @@ class TriggeredGraphExecution(
 
   /**
    * Record the specified flow as skipped. This is no-op if the flow is excluded in the refresh
-   * selection, or was already skipped by an earlier upstream failure.
+   * selection, or was already skipped by an earlier upstream failure. Once a stop is requested, it
+   * is also a no-op, so that the wind-down skips the queued flow with the stop's reason. The stop
+   * is checked for each flow, since a callback for an earlier flow can request it.
    */
   private def recordSkippedIfSelected(flowIdentifier: TableIdentifier): Unit = {
     val state = pipelineState(flowIdentifier)
-    if (state != StreamState.EXCLUDED && state != StreamState.SKIPPED) {
+    if (!stopRequested && state != StreamState.EXCLUDED && state != StreamState.SKIPPED) {
       val flow = graphForExecution.resolvedFlow(flowIdentifier)
       pipelineState.put(flowIdentifier, StreamState.SKIPPED)
       logWarning(

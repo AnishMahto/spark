@@ -1115,6 +1115,99 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     assert(sessionHolder.getPipelineExecution("first_graph").isEmpty)
     assert(sessionHolder.getPipelineExecution("second_graph").isEmpty)
   }
+
+  test("A session close waits for a removal that is stopping the same run") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    val stopEntered = new CountDownLatch(1)
+    val stopReleased = new CountDownLatch(1)
+    val pipelineUpdateContext = new PipelineUpdateContextImpl(
+      new DataflowGraph(Seq(), Seq(), Seq(), Seq()),
+      (_: PipelineEvent) => None,
+      storageRoot = "file:///test_storage_root") {
+      override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
+        override def executionStarted: Boolean = true
+        override def requestStop(): Unit = ()
+        override def stopPipeline(): Unit = {
+          stopEntered.countDown()
+          assert(stopReleased.await(60, TimeUnit.SECONDS), "The stop was never released.")
+        }
+      }
+    }
+    sessionHolder.cachePipelineExecution("held_graph", pipelineUpdateContext)
+    val removal = new Thread(() => sessionHolder.removeAllPipelineExecutions())
+    val closed = new CountDownLatch(1)
+    val closing = new Thread(() => {
+      sessionHolder.close()
+      closed.countDown()
+    })
+    try {
+      removal.start()
+      assert(stopEntered.await(60, TimeUnit.SECONDS), "The stop never started.")
+      closing.start()
+      // The removal is still stopping the run, which stays cached until that stop is waited for, so
+      // the close must wait for the same stop.
+      assert(
+        !closed.await(2, TimeUnit.SECONDS),
+        "The close returned while a run was still stopping.")
+    } finally {
+      stopReleased.countDown()
+    }
+    removal.join(60000)
+    closing.join(60000)
+    assert(closed.await(60, TimeUnit.SECONDS), "The close did not return after the stop.")
+  }
+
+  test("An interrupted removal keeps its interrupt, and the run stays cached until it stops") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    val stopEntered = new CountDownLatch(1)
+    val bothEntered = new CountDownLatch(2)
+    val stopReleased = new CountDownLatch(1)
+    val pipelineUpdateContext = new PipelineUpdateContextImpl(
+      new DataflowGraph(Seq(), Seq(), Seq(), Seq()),
+      (_: PipelineEvent) => None,
+      storageRoot = "file:///test_storage_root") {
+      override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
+        override def executionStarted: Boolean = true
+        override def requestStop(): Unit = ()
+        override def stopPipeline(): Unit = {
+          stopEntered.countDown()
+          bothEntered.countDown()
+          assert(stopReleased.await(60, TimeUnit.SECONDS), "The stop was never released.")
+        }
+      }
+    }
+    sessionHolder.cachePipelineExecution("held_graph", pipelineUpdateContext)
+    val removal = new Thread(() => sessionHolder.removeAllPipelineExecutions())
+    val interruptedKept = new AtomicBoolean(false)
+    val interruptedReturned = new CountDownLatch(1)
+    val interrupted = new Thread(() => {
+      sessionHolder.removeAllPipelineExecutions()
+      interruptedKept.set(Thread.currentThread().isInterrupted)
+      interruptedReturned.countDown()
+    })
+    try {
+      removal.start()
+      assert(stopEntered.await(60, TimeUnit.SECONDS), "The stop never started.")
+      interrupted.start()
+      assert(bothEntered.await(60, TimeUnit.SECONDS), "The second removal never reached the stop.")
+      interrupted.interrupt()
+      assert(
+        interruptedReturned.await(60, TimeUnit.SECONDS),
+        "The interrupted removal did not return while the stop was running.")
+      assert(interruptedKept.get(), "The interrupted removal did not keep its interrupt.")
+      assert(
+        sessionHolder.getPipelineExecution("held_graph").nonEmpty,
+        "The run left the cache before its stop was waited for.")
+    } finally {
+      stopReleased.countDown()
+    }
+    removal.join(60000)
+    assert(
+      sessionHolder.getPipelineExecution("held_graph").isEmpty,
+      "The run stayed cached after its stop was waited for.")
+  }
 }
 
 /** Holds a running batch flow's UDF, so a test can close a session while the run executes. */
