@@ -27,6 +27,7 @@ import scala.concurrent.duration.Duration
 import scala.util.Try
 
 import org.apache.hadoop.fs.RawLocalFileSystem
+import org.apache.logging.log4j.Level
 import org.mockito.Mockito
 
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -1996,36 +1997,40 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("an interrupt whose resolution outlives the termination timeout fails the run") {
-    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "1000") {
-      val input = newStreamingInput()
-      val resolutionEntered = new CountDownLatch(1)
-      val releaseResolution = new CountDownLatch(1)
-      val pipelineDef = heldResolutionPipeline(input, resolutionEntered, releaseResolution)
-      val updateContext =
-        TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-      @volatile var callerInterruptKept = false
-      val (runner, runError) = runInThread {
-        try updateContext.pipelineExecution.runPipeline()
-        finally callerInterruptKept = Thread.currentThread().isInterrupted
-      }
-      try {
-        assert(resolutionEntered.await(60, TimeUnit.SECONDS), "Resolution never reached the flow.")
-        runner.interrupt()
-        runner.join(60 * 1000)
-        assert(!runner.isAlive, "runPipeline did not return once its timeout ran out.")
-        assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
-        val states = runStates(updateContext)
-        assert(states == Seq(RunState.FAILED), s"The run reported $states.")
-        val failed = updateContext.eventBuffer.getEvents.find(
-          _.details == RunProgress(RunState.FAILED))
-        assert(
-          failed.exists(_.message.contains("graph resolution")),
-          s"The run reported ${failed.map(_.message)}.")
-        assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
-      } finally {
-        releaseResolution.countDown()
-        runner.join(60 * 1000)
+  test("an interrupt whose resolution outlives the timeout cancels the run with a warning") {
+    val logAppender = new LogAppender("resolution timeout")
+    withLogAppender(logAppender) {
+      withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "1000") {
+        val input = newStreamingInput()
+        val resolutionEntered = new CountDownLatch(1)
+        val releaseResolution = new CountDownLatch(1)
+        val pipelineDef = heldResolutionPipeline(input, resolutionEntered, releaseResolution)
+        val updateContext =
+          TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+        @volatile var callerInterruptKept = false
+        val (runner, runError) = runInThread {
+          try updateContext.pipelineExecution.runPipeline()
+          finally callerInterruptKept = Thread.currentThread().isInterrupted
+        }
+        try {
+          assert(
+            resolutionEntered.await(60, TimeUnit.SECONDS),
+            "Resolution never reached the flow.")
+          runner.interrupt()
+          runner.join(60 * 1000)
+          assert(!runner.isAlive, "runPipeline did not return once its timeout ran out.")
+          assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+          val states = runStates(updateContext)
+          assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
+          val warned = logAppender.loggingEvents.exists { e =>
+            e.getLevel == Level.WARN && e.getMessage.getFormattedMessage.contains("resolution task")
+          }
+          assert(warned, "The run did not log a warning about the resolution tasks still running.")
+          assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
+        } finally {
+          releaseResolution.countDown()
+          runner.join(60 * 1000)
+        }
       }
     }
   }

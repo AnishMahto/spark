@@ -30,6 +30,7 @@ import java.util.concurrent.{
 import scala.jdk.CollectionConverters._
 import scala.util.control.NoStackTrace
 
+import org.apache.spark.internal.{LogKeys, Logging}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.util.ThreadUtils
 
@@ -53,7 +54,7 @@ import org.apache.spark.util.ThreadUtils
  * DataflowGraphTransformer.withDataflowGraphTransformer.
  * @param graph: Any Dataflow Graph
  */
-class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
+class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable with Logging {
   import DataflowGraphTransformer._
 
   private var tables: Seq[Table] = graph.tables
@@ -363,9 +364,9 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
   /**
    * Ends a resolution whose caller was interrupted, once the tasks in flight have finished. The
    * tasks are not interrupted, since they share file system and catalog clients. The wait ignores
-   * interrupts and is bounded by `timeoutMs`. When it runs out, the run fails naming graph
-   * resolution. Otherwise the caller's interrupt is raised again, so that the run ends as CANCELED.
-   * Either way the interrupt flag is restored before this returns or throws.
+   * interrupts and is bounded by `timeoutMs`. When it runs out, the tasks still running change no
+   * tables, so the run is canceled with a warning, and they finish on their own. Either way the
+   * caller's interrupt flag is restored before this throws.
    */
   private def awaitInFlight(
       completionService: ExecutorCompletionService[Unit],
@@ -374,17 +375,21 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
     val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
     var remaining = inFlight
     try {
-      while (remaining > 0) {
-        val leftNanos = deadline - System.nanoTime()
-        if (leftNanos <= 0) {
-          throw RunTerminationException(FailureStoppingGraphResolution())
-        }
+      while (remaining > 0 && System.nanoTime() < deadline) {
         try {
-          if (completionService.poll(leftNanos, TimeUnit.NANOSECONDS) != null) remaining -= 1
+          if (completionService.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) != null) {
+            remaining -= 1
+          }
         } catch {
           // The wait is bounded, so an interrupt during it does not end the wait.
           case _: InterruptedException =>
         }
+      }
+      if (remaining > 0) {
+        logWarning(
+          log"Graph resolution was interrupted, and ${MDC(LogKeys.NUM_TASKS, remaining)} " +
+          log"resolution task(s) were still running after the termination timeout. The run is " +
+          log"canceled, and those tasks finish on their own.")
       }
       throw new InterruptedException("The caller of graph resolution was interrupted.")
     } finally {
