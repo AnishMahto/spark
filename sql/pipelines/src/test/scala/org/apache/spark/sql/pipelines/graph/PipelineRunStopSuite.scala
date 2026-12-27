@@ -766,6 +766,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("an interrupted wait for a failed stop reports FailureStoppingFlow when the run reports") {
+    resetGate()
     val input = newStreamingInput()
     val updateContext = TestPipelineUpdateContext(
       spark,
@@ -793,17 +794,35 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     stopper.start()
     assert(stopEntered.await(60, TimeUnit.SECONDS), "The stop never started.")
 
-    // The caller is interrupted before it waits. The wait must not return before the run reports.
-    Thread.currentThread().interrupt()
-    releaseStop.countDown()
-    val thrown = intercept[RunTerminationException] {
-      graphExecution.awaitStoppedUninterruptibly(System.nanoTime() + TimeUnit.SECONDS.toNanos(60))
-    }
+    // The waiter is interrupted before it waits. The wait must not return before the run
+    // reports, and it must hand the interrupt back. A dedicated thread keeps the interrupt
+    // away from this thread, so the joins and assertions below are not interrupted.
+    @volatile var waitError: Throwable = null
+    @volatile var waitInterruptRestored = false
+    val waiter = new Thread(() => {
+      Thread.currentThread().interrupt()
+      releaseStop.countDown()
+      try {
+        val deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+        graphExecution.awaitStoppedUninterruptibly(deadlineNanos)
+      } catch {
+        case e: Throwable => waitError = e
+      }
+      waitInterruptRestored = Thread.interrupted()
+    })
+    waiter.start()
+    waiter.join(60 * 1000)
     stopper.join(60 * 1000)
+    assert(!waiter.isAlive, "The wait never returned.")
+    assert(!stopper.isAlive, "The stop never returned.")
     val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier("blocked_stream")))
-    assert(thrown.reason == expected, s"The wait threw ${thrown.reason}.")
+    val waitReason = waitError match {
+      case e: RunTerminationException => Some(e.reason)
+      case _ => None
+    }
+    assert(waitReason.contains(expected), s"The wait threw $waitError.")
     assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
-    assert(Thread.interrupted(), "The wait cleared the caller's interrupt.")
+    assert(waitInterruptRestored, "The wait did not restore the waiter's interrupt.")
   }
 
   test("a flow that finishes while the run is stopped leaves the run canceled") {
