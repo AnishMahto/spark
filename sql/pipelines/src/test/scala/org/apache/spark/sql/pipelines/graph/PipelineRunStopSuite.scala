@@ -53,6 +53,9 @@ object PipelineRunStopSuite {
   /** When set, the next checkpoint directory a run creates is held until its latch is released. */
   @volatile var holdCheckpointMkdirs: Option[(CountDownLatch, CountDownLatch)] = None
 
+  /** When set, every task of the test's stream fails, so its query fails. */
+  @volatile var failTasks: Boolean = false
+
   def onMkdirs(path: String): Unit = {
     if (path.contains("_checkpoints")) {
       holdCheckpointMkdirs.foreach { case (checkpointEntered, release) =>
@@ -2105,5 +2108,53 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(terminalReasons == Seq(UnexpectedRunFailure()), s"The run reported $terminalReasons.")
     val statuses = progressOf(updateContext, "interrupted_mv")
     assert(statuses.count(_ == FlowStatus.FAILED) == 1, s"The flow's events were $statuses.")
+  }
+
+  /** Fails the micro-batch's tasks while `PipelineRunStopSuite.failTasks` is set. */
+  private def failingWhileSetUdf = org.apache.spark.sql.functions.udf((_: Long) => {
+    if (PipelineRunStopSuite.failTasks) throw new IllegalStateException("The task fails.")
+    true
+  })
+
+  test("a streaming retry records RUNNING for the attempt whose query starts") {
+    val input = newStreamingInput()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "retried_stream",
+        query = Option(dfFlowFunc(input.toDF().filter(failingWhileSetUdf(col("value"))))))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val startups = new AtomicInteger()
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    PipelineRunStopSuite.failTasks = true
+    try {
+      withSQLConf(
+          SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
+          SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
+          SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
+        val graphExecution = new TriggeredGraphExecution(
+          initializeGraph(updateContext),
+          updateContext,
+          onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+          override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+            // The first attempt's query fails. The retry's query runs, so its tasks succeed.
+            if (startups.incrementAndGet() == 2) PipelineRunStopSuite.failTasks = false
+            super.planAndStartFlow(flow)
+          }
+        }
+        graphExecution.start()
+        graphExecution.awaitCompletion()
+      }
+    } finally {
+      PipelineRunStopSuite.failTasks = false
+    }
+    assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
+    // The listener reports a query's start asynchronously, so the retry's RUNNING is awaited.
+    awaitCondition("The retry's RUNNING was never recorded.")(
+      progressOf(updateContext, "retried_stream").count(_ == FlowStatus.RUNNING) == 2)
+    val statuses = progressOf(updateContext, "retried_stream")
+    assert(
+      statuses.count(_ == FlowStatus.FAILED) == 1 && statuses.count(_ == FlowStatus.COMPLETED) == 1,
+      s"The flow's events were $statuses.")
   }
 }

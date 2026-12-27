@@ -16,13 +16,11 @@
  */
 package org.apache.spark.sql.pipelines.logging
 
-import java.util.UUID
-
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.pipelines.graph.{DataflowGraph, GraphIdentifierManager, PipelineUpdateContext, ResolvedFlow}
-import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryListener}
+import org.apache.spark.sql.streaming.StreamingQueryListener
 
 /**
  * A streaming listener that converts streaming events into pipeline events for the relevant flows.
@@ -34,13 +32,10 @@ class StreamListener(
 ) extends StreamingQueryListener
     with Logging {
 
-  private val queries = new java.util.concurrent.ConcurrentHashMap[UUID, StreamingQuery]()
-
   private def spark = SparkSession.active
 
   override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = {
     val stream = spark.streams.get(event.id)
-    queries.put(event.runId, stream)
     val flow = getFlowFromStreamName(stream.name)
     // A flow whose final event is decided has ended, so it reports no later progress.
     if (!finalEventDecided(flow.identifier)) env.flowProgressEventLogger.recordRunning(flow)
@@ -48,14 +43,7 @@ class StreamListener(
 
   override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent): Unit = {}
 
-  override def onQueryTerminated(event: StreamingQueryListener.QueryTerminatedEvent): Unit = {
-    // if the non-pipelines managed stream is started before flow execution started,
-    // onQueryStarted would not have captured the stream and it will not be in the queries map
-    if (!queries.containsKey(event.runId)) return
-
-    // The scheduler records a streaming flow's completion or failure, claiming it first.
-    queries.remove(event.runId)
-  }
+  override def onQueryTerminated(event: StreamingQueryListener.QueryTerminatedEvent): Unit = {}
 
   private def getFlowFromStreamName(streamName: String): ResolvedFlow = {
     val flowIdentifier = GraphIdentifierManager.parseTableIdentifier(streamName, env.spark)
