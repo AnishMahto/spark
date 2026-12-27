@@ -61,8 +61,6 @@ class PipelineExecution(context: PipelineUpdateContext) {
   /** [Visible for testing] Published under `lock` once the run's graph exists. */
   @volatile private[pipelines] var graphExecution: Option[TriggeredGraphExecution] = None
 
-  def executionStarted: Boolean = graphExecution.nonEmpty
-
   private def stopRequested: Boolean = stopSignal.getCount == 0
 
   /** Records a stop without waiting for it. A running run moves to STOPPING. */

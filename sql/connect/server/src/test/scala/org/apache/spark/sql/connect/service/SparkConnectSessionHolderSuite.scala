@@ -836,7 +836,6 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
         (_: PipelineEvent) => None,
         storageRoot = "file:///test_storage_root") {
         override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
-          override def executionStarted: Boolean = true
           override def requestStop(): Unit = requested.synchronized { requested += graphId }
           override def stopPipeline(): Unit = {
             requestedAtWaits.synchronized { requestedAtWaits += requested.size }
@@ -1098,7 +1097,6 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
         (_: PipelineEvent) => None,
         storageRoot = "file:///test_storage_root") {
         override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
-          override def executionStarted: Boolean = true
           override def requestStop(): Unit = requested.synchronized { requested += graphId }
           override def stopPipeline(): Unit = {
             requestedAtWaits.synchronized { requestedAtWaits += requested.size }
@@ -1128,7 +1126,6 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       (_: PipelineEvent) => None,
       storageRoot = "file:///test_storage_root") {
       override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
-        override def executionStarted: Boolean = true
         override def requestStop(): Unit = ()
         override def stopPipeline(): Unit = {
           stopEntered.countDown()
@@ -1171,7 +1168,6 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       (_: PipelineEvent) => None,
       storageRoot = "file:///test_storage_root") {
       override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
-        override def executionStarted: Boolean = true
         override def requestStop(): Unit = ()
         override def stopPipeline(): Unit = {
           stopEntered.countDown()
@@ -1220,7 +1216,6 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       (_: PipelineEvent) => None,
       storageRoot = "file:///test_storage_root") {
       override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
-        override def executionStarted: Boolean = true
         override def requestStop(): Unit = ()
         // The run never reports an end here, so only the removal's wait decides whether it stays.
         override def stopPipeline(): Unit = {

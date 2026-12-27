@@ -626,21 +626,20 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     )
   }
 
-  test("stopPipeline returns while the terminal callback calls executionStarted") {
+  test("stopPipeline returns while the terminal callback runs") {
     resetGate()
     val input = newStreamingInput()
     val pipelineDef = streamingPipeline(input, "blocked_stream")
-    @volatile var startedFromCallback: Option[Boolean] = None
+    @volatile var terminalCallbackRan = false
     val updateContext = new TestPipelineUpdateContext(
       spark,
       pipelineDef.toDataflowGraph,
       storageRoot) {
       override val eventCallback: PipelineEvent => Unit = { event =>
         eventBuffer.addEvent(event)
-        // The terminal event reads the run's graph, which must not wait for the run.
+        // The stop waits while this callback runs, so the callback must not wait for the stop.
         event.details match {
-          case RunProgress(state) if state == RunState.CANCELED =>
-            startedFromCallback = Some(pipelineExecution.executionStarted)
+          case RunProgress(state) if state == RunState.CANCELED => terminalCallbackRan = true
           case _ =>
         }
       }
@@ -653,7 +652,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
       assert(!stopper.isAlive, "stopPipeline() did not return.")
       assert(stopError.get() == null, s"stopPipeline() failed: ${stopError.get()}")
-      assert(startedFromCallback == Some(true), "The terminal callback did not run.")
+      assert(terminalCallbackRan, "The terminal callback did not run.")
     }
   }
 
@@ -1677,9 +1676,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
         "The run never reached its blocking UDF."
       )
-      // Same sequence as session close: check that the run started, then stop it.
+      // The run has published its graph, so the stop waits on that graph.
       val (stopThread, stopError) = runInThread {
-        assert(updateContext.pipelineExecution.executionStarted)
+        assert(updateContext.pipelineExecution.graphExecution.nonEmpty)
         updateContext.pipelineExecution.stopPipeline()
       }
       stopper = stopThread

@@ -86,7 +86,8 @@ abstract class GraphExecution(
   }
 
   /**
-   * Stops this execution by stopping all streams and terminating any other resources.
+   * Removes this execution's streaming listener. The streams and any other resources are stopped
+   * by the triggered execution's wind-down, not here.
    *
    * This method may be called multiple times due to race conditions and must be idempotent.
    */
