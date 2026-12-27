@@ -1260,9 +1260,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     @volatile var heldStopped = false
     @volatile var heldStoppedAtReport = Option.empty[Boolean]
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    // The fatal stop fails only once the held stop has started, and the held stop is released only
-    // once the fatal stop has failed. Both stops are in flight whatever order the stop tasks are
-    // visited in, so a report that does not wait for the held stop sees it unfinished.
+    // The held stop starts first and is released only as the fatal stop fails. A report that does
+    // not wait for the held stop usually sees it unfinished.
     val heldStopStarted = new CountDownLatch(1)
     val fatalStopFailed = new CountDownLatch(1)
     val heldStopReleased = new CountDownLatch(1)
