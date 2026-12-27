@@ -864,11 +864,15 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   test("a stop stops a running flow before a callback that throws for an ended flow is recorded") {
     resetGate()
+    @volatile var heldStoppedBeforeEndedCallback = Option.empty[Boolean]
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView("ended_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
+      // One task holds the flow. A blocked task per core would leave the ended flow's job no core
+      // to run on, since the test session has two.
       registerMaterializedView(
         "held_mv",
-        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
+        query = dfFlowFunc(
+          spark.range(3).toDF("value").coalesce(1).filter(blockingUdf(col("value"))))
       )
     }
     val updateContext = new TestPipelineUpdateContext(
@@ -878,6 +882,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       override val eventCallback: PipelineEvent => Unit = { event =>
         eventBuffer.addEvent(event)
         if (event.details == FlowProgress(FlowStatus.COMPLETED)) {
+          // The wind-down waits for the running flow's stop before it records the ended flow, so
+          // the running flow's STOPPED is already recorded here.
+          heldStoppedBeforeEndedCallback =
+            Some(progressOf(this, "held_mv").contains(FlowStatus.STOPPED))
           throw new IllegalStateException("The callback failed.")
         }
       }
@@ -905,6 +913,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
     assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
     assert(heldStoppedAtReport, "The running flow was not stopped before the run reported.")
+    assert(
+      heldStoppedBeforeEndedCallback.contains(true),
+      s"The running flow had not reported STOPPED when the ended flow's callback ran: " +
+        s"$heldStoppedBeforeEndedCallback.")
     val heldStatuses = progressOf(updateContext, "held_mv")
     assert(
       heldStatuses.count(_ == FlowStatus.STOPPED) == 1 &&
@@ -1248,6 +1260,16 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     @volatile var heldStopped = false
     @volatile var heldStoppedAtReport = Option.empty[Boolean]
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    // The fatal stop fails only once the held stop has started, and the held stop is released only
+    // once the fatal stop has failed. Both stops are in flight whatever order the stop tasks are
+    // visited in, so a report that does not wait for the held stop sees it unfinished.
+    val heldStopStarted = new CountDownLatch(1)
+    val fatalStopFailed = new CountDownLatch(1)
+    val heldStopReleased = new CountDownLatch(1)
+    new Thread(() => {
+      fatalStopFailed.await(60, TimeUnit.SECONDS)
+      heldStopReleased.countDown()
+    }).start()
     val graphExecution = new TriggeredGraphExecution(
       initializeGraph(updateContext),
       updateContext,
@@ -1257,13 +1279,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       }) {
       override def stopFlow(pf: FlowExecution): Unit = {
         if (pf.identifier == fullyQualifiedIdentifier("fatal_stream")) {
+          assert(heldStopStarted.await(60, TimeUnit.SECONDS), "The held stop never started.")
+          fatalStopFailed.countDown()
           // scalastyle:off throwerror
           throw new InternalError("The flow cannot be stopped.")
           // scalastyle:on throwerror
         }
-        // The held flow's stop takes a while, so a report that does not wait for it sees the flow
-        // still running.
-        Thread.sleep(500)
+        heldStopStarted.countDown()
+        assert(heldStopReleased.await(60, TimeUnit.SECONDS), "The held stop was never released.")
         super.stopFlow(pf)
         heldStopped = true
       }
