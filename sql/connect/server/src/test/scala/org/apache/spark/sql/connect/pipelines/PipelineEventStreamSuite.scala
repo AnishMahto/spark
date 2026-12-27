@@ -135,74 +135,83 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
   }
 
   test("a stopped run whose flow fails to stop ends the client's StartRun with the failure") {
-    withRawBlockingStub { implicit stub =>
-      val graphId = createDataflowGraph
-      val pipeline = new TestPipelineDefinition(graphId) {
-        createTable(
-          name = "a",
-          outputType = proto.OutputType.MATERIALIZED_VIEW,
-          sql = Some("SELECT * FROM RANGE(1)"))
-        createTable(
-          name = "b",
-          outputType = proto.OutputType.TABLE,
-          sql = Some(
-            "SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept FROM STREAM a"))
-      }
-      registerPipelineOutputs(pipeline)
-      val session = getDefaultSessionHolder.session
-      session.conf.set(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key, "2000")
-      // A stopping query thread takes this lock before it exits. Holding it keeps the stream's stop
-      // from finishing within the timeout, so the stream fails to stop.
-      val terminationLock = {
-        val field = session.streams.getClass.getDeclaredFields
-          .find(_.getName.endsWith("awaitTerminationLock")).get
-        field.setAccessible(true)
-        field.get(session.streams)
-      }
-      val lockHeld = new CountDownLatch(1)
-      val releaseLock = new CountDownLatch(1)
-      val lockHolder = new Thread(() => terminationLock.synchronized {
-        lockHeld.countDown()
-        releaseLock.await()
-      })
-      lockHolder.start()
-      assert(lockHeld.await(60, TimeUnit.SECONDS), "The lock was never taken.")
-      try {
-        val capturedEvents = new ArrayBuffer[PipelineEvent]()
-        withClient { client =>
-          val startRunRequest = buildStartRunPlan(
-            proto.PipelineCommand.StartRun
-              .newBuilder()
-              .setDataflowGraphId(graphId)
-              .setStorage(storageRoot)
-              .build())
-          val error = intercept[Exception] {
-            val responseIterator = client.execute(startRunRequest)
-            while (responseIterator.hasNext) {
-              val response = responseIterator.next()
-              if (response.hasPipelineEventResult) {
-                val event = response.getPipelineEventResult.getEvent
-                capturedEvents.append(event)
-                if (event.getMessage.contains("Flow spark_catalog.default.b is RUNNING")) {
-                  getDefaultSessionHolder.removeAllPipelineExecutions()
+    Seq[(String, SparkConnectClient => Unit, String)](
+      // Releasing the session stops the run, and the run's failure is the request's error.
+      ("session release", _ => getDefaultSessionHolder.removeAllPipelineExecutions(),
+        "PIPELINE_RUN_FAILED"),
+      // An interrupted request ends with the cancellation error, whatever the run's error was.
+      ("interrupt", client => client.interruptAll(), "OPERATION_CANCELED")
+    ).foreach { case (kind, stopRun, expectedError) =>
+      withRawBlockingStub { implicit stub =>
+        val graphId = createDataflowGraph
+        val pipeline = new TestPipelineDefinition(graphId) {
+          createTable(
+            name = "a",
+            outputType = proto.OutputType.MATERIALIZED_VIEW,
+            sql = Some("SELECT * FROM RANGE(1)"))
+          createTable(
+            name = "b",
+            outputType = proto.OutputType.TABLE,
+            sql = Some(
+              "SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept FROM STREAM a"))
+        }
+        registerPipelineOutputs(pipeline)
+        val session = getDefaultSessionHolder.session
+        session.conf.set(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key, "2000")
+        // A stopping query thread takes this lock before it exits. Holding it keeps the stream's
+        // stop from finishing within the timeout, so the stream fails to stop.
+        val terminationLock = {
+          val field = session.streams.getClass.getDeclaredFields
+            .find(_.getName.endsWith("awaitTerminationLock")).get
+          field.setAccessible(true)
+          field.get(session.streams)
+        }
+        val lockHeld = new CountDownLatch(1)
+        val releaseLock = new CountDownLatch(1)
+        val lockHolder = new Thread(() => terminationLock.synchronized {
+          lockHeld.countDown()
+          releaseLock.await()
+        })
+        lockHolder.start()
+        assert(lockHeld.await(60, TimeUnit.SECONDS), "The lock was never taken.")
+        try {
+          val capturedEvents = new ArrayBuffer[PipelineEvent]()
+          withClient { client =>
+            val startRunRequest = buildStartRunPlan(
+              proto.PipelineCommand.StartRun
+                .newBuilder()
+                .setDataflowGraphId(graphId)
+                .setStorage(storageRoot)
+                .build())
+            val error = intercept[Exception] {
+              val responseIterator = client.execute(startRunRequest)
+              while (responseIterator.hasNext) {
+                val response = responseIterator.next()
+                if (response.hasPipelineEventResult) {
+                  val event = response.getPipelineEventResult.getEvent
+                  capturedEvents.append(event)
+                  if (event.getMessage.contains("Flow spark_catalog.default.b is RUNNING")) {
+                    stopRun(client)
+                  }
                 }
               }
             }
+            val message = Option(error.getMessage).getOrElse("")
+            assert(message.contains(expectedError), s"After a $kind, the client got: $error")
+            if (kind == "session release") {
+              assert(message.contains("`default`.`b`"), s"The client got: $error")
+            }
+            val messages = capturedEvents.map(_.getMessage)
+            assert(
+              messages.exists(_.contains("'spark_catalog.default.b' has failed to stop")),
+              s"After a $kind, the client got no event that the stream failed to stop: $messages")
           }
-          val message = Option(error.getMessage).getOrElse("")
-          assert(
-            message.contains("PIPELINE_RUN_FAILED") && message.contains("`default`.`b`"),
-            s"The client got: $error")
-          val messages = capturedEvents.map(_.getMessage)
-          assert(
-            messages.exists(_.contains("'spark_catalog.default.b' has failed to stop")),
-            s"The client got no event that the stream failed to stop: $messages")
+        } finally {
+          releaseLock.countDown()
+          lockHolder.join(60 * 1000)
+          session.conf.unset(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key)
+          eventuallyWithTimeout(assert(session.streams.active.isEmpty))
         }
-      } finally {
-        releaseLock.countDown()
-        lockHolder.join(60 * 1000)
-        session.conf.unset(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key)
-        eventuallyWithTimeout(assert(session.streams.active.isEmpty))
       }
     }
   }
