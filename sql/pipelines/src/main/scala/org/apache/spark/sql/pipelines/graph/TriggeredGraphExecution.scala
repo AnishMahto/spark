@@ -279,8 +279,11 @@ class TriggeredGraphExecution(
         val flowIdentifier = flow.identifier
         logInfo(log"Starting flow ${MDC(LogKeys.FLOW_NAME, flow.identifier)}")
         env.flowProgressEventLogger.recordPlanningForBatchFlow(flow)
-        // A stop that arrives during the planning event, from any thread, must start no flow.
+        // A stop that arrives during the planning event, from any thread, must start no flow. The
+        // planned attempt goes back to queued, so the stop records it as skipped. A retry's state
+        // is its last failure, so without this its planned attempt would end with no final event.
         if (stopRequested) {
+          pipelineState.put(flowIdentifier, StreamState.QUEUED)
           concurrencyLimit.release()
           return
         }
