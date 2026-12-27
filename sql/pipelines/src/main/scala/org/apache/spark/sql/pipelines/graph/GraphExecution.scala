@@ -217,12 +217,29 @@ object GraphExecution extends Logging {
   }
 
   /**
+   * Represents that the `FlowExecution` failed with a fatal error, such as an out-of-memory error.
+   * The flow is not retried, and its downstream flows are skipped. The run is failed by the
+   * scheduling thread's outer handler, which does not use this reason.
+   */
+  private case class FatalFlowError(
+      cause: Throwable,
+      flowDisplayName: String
+  ) extends FlowExecutionStopReason {
+    override lazy val runTerminationReason: RunTerminationReason = {
+      QueryExecutionFailure(flowDisplayName, 0, Option(cause))
+    }
+    override lazy val failureMessage: String = {
+      s"Flow '$flowDisplayName' failed with a fatal error. It will not be retried."
+    }
+  }
+
+  /**
    * Analyze the exception thrown by flow execution and decide whether to retry the execution or
    * stop it. The result is either RetryFlowExecution or StopFlowExecution; this function does not
    * reanalyze the flow itself.
    * This should be the narrow waist for all exception analysis in flow execution.
-   * Currently it handles max retries and streaming source changes; other non-retryable errors are
-   * still routed through the retry path.
+   * Currently it handles fatal errors, streaming source changes and max retries; other
+   * non-retryable errors are still routed through the retry path.
    * TODO: extend this to include other non-retryable exceptions as well so we can have a single
    *  SoT for all these error matching logic.
    * @param ex Exception to analyze.
@@ -240,6 +257,9 @@ object GraphExecution extends Logging {
     val flowExecutionNonRetryableReasonOpt = if (PipelinesErrors.streamingSourcesChanged(error)) {
       // Source-set changes need a full refresh, so they are never retried.
       Some(StreamingSourcesChanged(error, flowDisplayName))
+    } else if (Utils.isFatalError(error)) {
+      // A fatal error is final: the flow is not retried, and its downstream flows are skipped.
+      Some(FatalFlowError(error, flowDisplayName))
     } else if (currentNumTries > maxAllowedRetries) {
       Some(MaxRetryExceeded(error, flowDisplayName, maxAllowedRetries))
     } else {

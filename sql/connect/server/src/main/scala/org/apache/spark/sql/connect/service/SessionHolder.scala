@@ -409,10 +409,12 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
 
     // Each cached run is asked to stop, and each stop is waited for, before the cleanup below,
     // which can block, so that no run is left to start its flows or to use what the cleanup tears
-    // down. A run stays cached until it has ended, so a removal that is still stopping it is
-    // waited for here as well. Waits up to the termination timeout for each run; a run whose stop
-    // fails is logged, and the cleanup proceeds. An interrupt of this thread ends the wait, and the
-    // interrupt is kept.
+    // down. A run stays cached until the wait for it ends, so a removal that is still stopping it
+    // is waited for here as well. Waits up to the termination timeout for each run; a run whose
+    // stop fails or times out is logged, and the cleanup proceeds. A timeout bounds graceful
+    // termination: once it runs out, the operation that timed out reports its own failure, and the
+    // owner's teardown still cleans up as much as it reasonably can. An interrupt of this thread
+    // ends the wait, and the interrupt is kept.
     stopCachedPipelineExecutions()
     // The cleanup below must not see an interrupt of this thread, which would cut it short. The
     // interrupt is restored once the cleanup is done, so the cleanup carries on in full.
@@ -588,9 +590,9 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
 
   /**
    * Requests the stop of every cached pipeline execution, then waits for each stop in turn. A run
-   * stays cached until it has ended, so a caller that overlaps this one waits for the same run. An
-   * interrupt of the calling thread ends the wait for the remaining runs, which stay cached, and
-   * the interrupt is kept.
+   * stays cached until the wait for it ends, so a caller that overlaps this one waits for the same
+   * run. An interrupt of the calling thread ends the wait for the remaining runs, which are removed
+   * as well, and the interrupt is kept.
    */
   private def stopCachedPipelineExecutions(): Unit = {
     // The snapshot and the closed check in cachePipelineExecution share one monitor, so a run
@@ -606,32 +608,42 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
 
   /**
    * Waits for each run's stop in turn, so that cleanup does not start while a run is still
-   * stopping. A run is removed from the cache only once it has ended. A stop that timed out, or one
-   * requested from the run's own callback, can return while the run is still running, so such a run
-   * stays cached and a later stop waits for it. An interrupt of the calling thread ends the wait
-   * for the remaining runs, and the interrupt is kept.
+   * stopping. Once the wait for a run ends, whatever its outcome, the run is removed from the
+   * cache: a stop that timed out, or one requested from the run's own callback, can return while
+   * the run still runs. An interrupt of the calling thread ends the wait for the remaining runs,
+   * which are removed without a wait, and the interrupt is kept. A timeout bounds graceful
+   * termination: once it runs out, the operation that timed out reports its own failure, and the
+   * owner's teardown still cleans up as much as it reasonably can.
    */
   private def awaitPipelineStops(runs: Seq[(String, PipelineUpdateContext)]): Unit = {
-    val remaining = runs.iterator
+    val pending = runs.iterator
     var interrupted = false
-    while (!interrupted && remaining.hasNext) {
-      val (graphId, context) = remaining.next()
-      try {
-        context.pipelineExecution.stopPipeline()
-      } catch {
-        case _: InterruptedException =>
-          Thread.currentThread().interrupt()
-          interrupted = true
-        case e: Throwable if !Utils.isFatalError(e) =>
-          logWarning("Failed to stop a pipeline execution.", e)
+    try {
+      while (pending.hasNext) {
+        val (graphId, context) = pending.next()
+        try {
+          if (!interrupted) context.pipelineExecution.stopPipeline()
+        } catch {
+          case _: InterruptedException =>
+            Thread.currentThread().interrupt()
+            interrupted = true
+          case e: Throwable if !Utils.isFatalError(e) =>
+            logWarning("Failed to stop a pipeline execution.", e)
+        } finally {
+          // Only the snapshot's entry goes, so a run registered after the snapshot stays.
+          pipelineExecutions.remove(graphId, context)
+        }
       }
-      if (!interrupted && context.pipelineExecution.hasEnded) {
-        pipelineExecutions.remove(graphId, context)
-      }
+    } finally {
+      // A fatal error ends the waiting as an interrupt does, so the runs not yet reached go too.
+      pending.foreach { case (graphId, context) => pipelineExecutions.remove(graphId, context) }
     }
   }
 
-  /** Stops all pipeline executions, and removes each one from the cache once it has ended. */
+  /**
+   * Stops all pipeline executions, and removes each one from the cache once the wait for it has
+   * ended.
+   */
   def removeAllPipelineExecutions(): Unit = {
     stopCachedPipelineExecutions()
   }

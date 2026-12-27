@@ -482,8 +482,10 @@ class TriggeredGraphExecution(
   }
 
   /**
-   * Stops the running flows and skips the queued ones, with the message for the run's `reason`.
-   * Runs on the control thread.
+   * Stops the running flows and skips the queued ones, with the message for the run's `reason`. A
+   * timeout bounds graceful termination: once it runs out, the operation that timed out reports its
+   * own failure, and the owner's teardown still cleans up as much as it reasonably can. Runs on the
+   * control thread.
    */
   private def stopInternal(reason: RunTerminationReason): Unit = {
     super.stop()

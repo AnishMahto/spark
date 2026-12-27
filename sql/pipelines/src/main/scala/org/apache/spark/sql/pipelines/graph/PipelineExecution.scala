@@ -66,15 +66,6 @@ class PipelineExecution(context: PipelineUpdateContext) {
 
   def executionStarted: Boolean = graphExecution.nonEmpty
 
-  /**
-   * Whether the run can no longer do work, so that a caller may drop it. That is when its terminal
-   * event has been reported and its graph has finished, or when it has not started and a stop has
-   * been requested, since its first stage then reports CANCELED without starting any work.
-   */
-  def hasEnded: Boolean = lock.synchronized {
-    doneSignal.getCount == 0 || (lifecycle == NotStarted && stopRequested)
-  }
-
   private def stopRequested: Boolean = stopSignal.getCount == 0
 
   /** Records a stop without waiting for it. A running run moves to STOPPING. */
@@ -218,7 +209,9 @@ class PipelineExecution(context: PipelineUpdateContext) {
 
   /**
    * Stops the pipeline execution, waiting up to the termination timeout for the run to report its
-   * outcome. From the run's own threads or a flow event callback, this only requests the stop.
+   * outcome. From the run's own threads or a flow event callback, this only requests the stop. A
+   * timeout bounds graceful termination: once it runs out, the operation that timed out reports its
+   * own failure, and the owner's teardown still cleans up as much as it reasonably can.
    */
   def stopPipeline(): Unit = {
     // Whether the run is active, and the stop's record, are decided in one critical section, so a

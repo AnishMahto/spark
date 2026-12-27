@@ -3103,6 +3103,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         "fatal_write_mv",
         query = dfFlowFunc(spark.range(1).toDF()),
         format = Option(classOf[LinkageErrorTableProvider].getName))
+      // Reads the failed write, so it is skipped for the upstream failure.
+      registerMaterializedView(
+        "fatal_read_mv",
+        query = sqlFlowFunc(spark, "SELECT * FROM fatal_write_mv"))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     @volatile var terminal: Option[RunTerminationReason] = None
@@ -3127,6 +3131,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         reported.await(60, TimeUnit.SECONDS),
         "The run did not report after its write threw a fatal error.")
       assert(terminal.exists(_.terminalState == RunState.FAILED), s"The run reported $terminal.")
+      // The write's FAILED event is at ERROR, and its reader is skipped for the upstream failure.
+      val writeLevels = failureLevels(updateContext, "fatal_write_mv")
+      assert(writeLevels == Seq(EventLevel.ERROR), s"The write's FAILED levels: $writeLevels")
+      val readerSkips = skipMessages(updateContext, "fatal_read_mv")
+      assert(
+        readerSkips.exists(_.contains("SKIPPED due to upstream failure")),
+        s"The reader's SKIPPED messages: $readerSkips")
       assert(
         progressOf(updateContext, "fatal_write_mv").count(_ == FlowStatus.RUNNING) == 1,
         "The write was retried after a fatal error.")
@@ -3383,6 +3394,17 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       .filter(_.origin.flowName.contains(flowName))
       .map(_.details)
       .collect { case FlowProgress(status) => status }
+  }
+
+  /** The messages of a flow's SKIPPED events, in order. */
+  private def skipMessages(
+      updateContext: TestPipelineUpdateContext,
+      name: String): Seq[String] = {
+    val flowName = fullyQualifiedIdentifier(name).unquotedString
+    updateContext.eventBuffer.getEvents
+      .filter(_.origin.flowName.contains(flowName))
+      .filter(_.details == FlowProgress(FlowStatus.SKIPPED))
+      .map(_.message)
   }
 
   /** The levels of a flow's FAILED events, in order. */

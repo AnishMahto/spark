@@ -18,6 +18,7 @@
 package org.apache.spark.sql.pipelines.graph
 
 import org.apache.spark.SparkFunSuite
+import org.apache.spark.sql.streaming.StreamingQueryException
 
 /**
  * Unit tests for the flow-execution decision logic: `PipelinesErrors.streamingSourcesChanged` and
@@ -86,5 +87,43 @@ class GraphExecutionSuite extends SparkFunSuite {
             QueryExecutionFailure("flow_a", maxRetries = 3, Some(transient)))
       case other => fail(s"expected StopFlowExecution, got $other")
     }
+  }
+
+  test("determineFlowExecutionActionFromError stops on a fatal error before checking retries") {
+    // scalastyle:off throwerror
+    val fatal = new OutOfMemoryError("The JVM is out of memory.")
+    // scalastyle:on throwerror
+    // A fatal error is final, so the flow is not retried even with retries left.
+    GraphExecution.determineFlowExecutionActionFromError(
+      ex = fatal,
+      flowDisplayName = "flow_a",
+      currentNumTries = 1,
+      maxAllowedRetries = 3) match {
+      case GraphExecution.StopFlowExecution(reason) =>
+        assert(reason.failureMessage.contains("fatal error"))
+        assert(reason.cause eq fatal)
+      case other => fail(s"expected StopFlowExecution, got $other")
+    }
+  }
+
+  test("determineFlowExecutionActionFromError retries an in-query error that a stream wraps") {
+    // scalastyle:off throwerror
+    val fatalInQuery = new OutOfMemoryError("The JVM is out of memory.")
+    // scalastyle:on throwerror
+    // A stream wraps any error from its query in StreamingQueryException, which is not fatal, so
+    // the stream keeps its retry path.
+    val wrapped = new StreamingQueryException(
+      queryDebugString = "",
+      cause = fatalInQuery,
+      startOffset = "",
+      endOffset = "",
+      errorClass = "STREAM_FAILED",
+      messageParameters = Map("id" -> "query-id", "runId" -> "run-id", "message" -> "failed"))
+    assert(
+      GraphExecution.determineFlowExecutionActionFromError(
+        ex = wrapped,
+        flowDisplayName = "flow_a",
+        currentNumTries = 1,
+        maxAllowedRetries = 3) == GraphExecution.RetryFlowExecution)
   }
 }
