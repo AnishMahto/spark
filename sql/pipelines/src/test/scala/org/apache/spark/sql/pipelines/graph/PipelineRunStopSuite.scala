@@ -1038,7 +1038,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(spark.streams.active.isEmpty, s"Streams are active: ${spark.streams.active.toSeq}")
   }
 
-  test("a stop waits for every stop task before a fatal error reaches the report") {
+  test("a fatal error in a flow's stop waits for every stop and reports FailureStoppingFlow") {
     resetGate()
     val fatalInput = newStreamingInput()
     val heldInput = newStreamingInput()
@@ -1082,9 +1082,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         progressOf(updateContext, "held_stream").contains(FlowStatus.RUNNING)
     }
 
-    graphExecution.stop()
+    val thrown = intercept[RunTerminationException](graphExecution.stop())
 
-    assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+    val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier("fatal_stream")))
+    assert(thrown.reason == expected, s"The stop threw ${thrown.reason}.")
+    assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
     assert(
       heldStoppedAtReport.contains(true),
       s"The run reported before the held flow stopped: $heldStoppedAtReport.")

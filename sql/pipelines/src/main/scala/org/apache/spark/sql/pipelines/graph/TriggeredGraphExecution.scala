@@ -29,7 +29,7 @@ import java.util.concurrent.{
 import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
-import scala.util.{Failure, Try}
+import scala.util.{Failure, Success, Try}
 import scala.util.control.NonFatal
 
 import com.google.common.util.concurrent.Uninterruptibles
@@ -117,7 +117,10 @@ class TriggeredGraphExecution(
       case e: RunTerminationException => e.reason
       case e: Throwable if Utils.isFatalError(e) =>
         // The run is reported before a fatal error propagates, so it is never left unreported.
-        reportTerminalOutcome(if (stopRequested) RunCanceled() else UnexpectedRunFailure())
+        reportTerminalOutcome(
+          if (flowsFailedToStop.nonEmpty) FailureStoppingFlow(flowsFailedToStop)
+          else if (stopRequested) RunCanceled()
+          else UnexpectedRunFailure())
         throw e
       case NonFatal(e) =>
         logError(s"Exception thrown while stopping the update...", e)
@@ -135,7 +138,11 @@ class TriggeredGraphExecution(
         } catch {
           // A failure reports the run before the thread ends, so the run is never left unreported.
           case e: Throwable =>
-            windDownAndReport(if (stopRequested) RunCanceled() else UnexpectedRunFailure())
+            // A fatal error from the wind-down has reported the run already. Winding down again
+            // would find no running flows and clear the flows that failed to stop.
+            if (reportedOutcome.isEmpty) {
+              windDownAndReport(if (stopRequested) RunCanceled() else UnexpectedRunFailure())
+            }
             throw e
         } finally {
           TriggeredGraphExecution.super.stop()
@@ -463,8 +470,9 @@ class TriggeredGraphExecution(
       flowsWithState(StreamState.RUNNING).partition(flowExecutions(_).isCompleted)
     // 16 is the default of maxConcurrentFlows, so that by default all flows are stopped at once.
     val stopPool = ThreadUtils.newDaemonCachedThreadPool("stop-flow", 16)
-    flowsFailedToStop = try {
-      val stops = running.toSeq.map { flowName =>
+    val stopOutcomes = try {
+      val flowNames = running.toSeq
+      val stops = flowNames.map { flowName =>
         stopPool.submit(new Callable[Option[TableIdentifier]] {
           override def call(): Option[TableIdentifier] = {
             flowExecutions.get(flowName).flatMap { f =>
@@ -480,15 +488,22 @@ class TriggeredGraphExecution(
           }
         })
       }
-      // Every stop is awaited before a failure is rethrown, so that no flow is still stopping when
-      // the run reports.
-      val outcomes = stops.map(stop => Try(Uninterruptibles.getUninterruptibly(stop)))
-      outcomes.collectFirst { case Failure(e) => e }.foreach { e =>
-        throw Option(e.getCause).getOrElse(e)
+      // Every stop is awaited before a fatal error is rethrown, so that no flow is still stopping
+      // when the run reports.
+      flowNames.zip(stops).map { case (flowName, stop) =>
+        flowName -> Try(Uninterruptibles.getUninterruptibly(stop))
       }
-      outcomes.flatMap(_.get)
     } finally {
       stopPool.shutdown()
+    }
+    // A flow whose stop fails with a fatal error has not stopped, so it fails to stop, as the
+    // others do.
+    flowsFailedToStop = stopOutcomes.flatMap {
+      case (_, Success(failedToStop)) => failedToStop
+      case (flowName, Failure(_)) => Some(flowName)
+    }
+    stopOutcomes.collectFirst { case (_, Failure(e)) => e }.foreach { e =>
+      throw Option(e.getCause).getOrElse(e)
     }
     ended.foreach(flowIdentifier => recordDuringStop(flowIdentifier)(recordEnded(flowIdentifier)))
     // A flow waiting to retry keeps its last FAILED event. Its retry never started, and the run's
