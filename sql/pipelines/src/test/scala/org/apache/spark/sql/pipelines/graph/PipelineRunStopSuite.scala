@@ -16,7 +16,8 @@
  */
 package org.apache.spark.sql.pipelines.graph
 
-import java.io.InterruptedIOException
+import java.io.{InterruptedIOException, IOException}
+import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeoutException, TimeUnit}
@@ -29,6 +30,7 @@ import scala.util.Try
 import org.apache.hadoop.fs.RawLocalFileSystem
 import org.apache.logging.log4j.Level
 import org.mockito.Mockito
+import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
@@ -62,6 +64,9 @@ object PipelineRunStopSuite {
   /** When set, every task of the test's stream fails, so its query fails. */
   @volatile var failTasks: Boolean = false
 
+  /** When set, deletes outside checkpoint directories fail, as a table truncation's would. */
+  @volatile var failTableDeletes: Boolean = false
+
   /** Raises the interrupt once the first checkpoint directory of the reset has been created. */
   def afterMkdirs(path: String): Unit = {
     if (interruptCheckpointMkdirs && path.contains("_checkpoints")) {
@@ -89,6 +94,13 @@ class HoldingLocalFileSystem extends RawLocalFileSystem {
     PipelineRunStopSuite.afterMkdirs(f.toString)
     created
   }
+
+  override def delete(f: org.apache.hadoop.fs.Path, recursive: Boolean): Boolean = {
+    if (PipelineRunStopSuite.failTableDeletes && !f.toString.contains("_checkpoints")) {
+      throw new IOException("The table setup cannot delete its data.")
+    }
+    super.delete(f, recursive)
+  }
 }
 
 class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
@@ -105,6 +117,28 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   private def releaseGate(): Unit = PipelineRunStopSuite.gate.countDown()
+
+  /**
+   * Returns the query with its `awaitTermination` held until the latch is released. Only that call
+   * is held: the query runs and fails on its own, so a test can hold a stream's status future
+   * after its query has ended.
+   */
+  private def awaitTerminationHeld(
+      query: StreamingQuery,
+      release: CountDownLatch): StreamingQuery = {
+    val handler = new InvocationHandler {
+      override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
+        if (method.getName == "awaitTermination" && method.getParameterCount == 0) {
+          assert(release.await(60, TimeUnit.SECONDS), "The awaitTermination was never released.")
+        }
+        try method.invoke(query, Option(args).getOrElse(Array.empty[AnyRef]): _*)
+        catch { case e: InvocationTargetException => throw e.getCause }
+      }
+    }
+    val queryClass = classOf[StreamingQuery]
+    Proxy.newProxyInstance(queryClass.getClassLoader, Array(queryClass), handler)
+      .asInstanceOf[StreamingQuery]
+  }
 
   override def afterEach(): Unit = {
     releaseGate()
@@ -810,6 +844,122 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
     // A stop once the run has ended, as when its session is closed later, does not fail.
     graphExecution.stop()
+  }
+
+  test("a stream whose query has ended is classified before its awaitTermination returns") {
+    val input = newStreamingInput()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "ended_stream",
+        query = Option(dfFlowFunc(input.toDF().filter(failingWhileSetUdf(col("value"))))))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val resolved = initializeGraph(updateContext)
+    val identifier = fullyQualifiedIdentifier("ended_stream")
+    val awaitReleased = new CountDownLatch(1)
+    val checkpoint = Files.createTempDirectory("ended-stream-checkpoints").resolve("checkpoint")
+    val execution = new StreamingTableWrite(
+      identifier = identifier,
+      flow = resolved.resolvedFlow(identifier),
+      graph = resolved,
+      updateContext = updateContext,
+      checkpointPath = checkpoint.toString,
+      trigger = Trigger.AvailableNow(),
+      destination = resolved.table(identifier),
+      sqlConf = Map.empty
+    ) {
+      override def startStream(): StreamingQuery =
+        awaitTerminationHeld(super.startStream(), awaitReleased)
+    }
+    PipelineRunStopSuite.failTasks = true
+    try {
+      execution.executeAsync()
+      // The query fails while its awaitTermination is held, so the status future is still pending.
+      eventually(timeout(Span(60, Seconds))) {
+        assert(execution.getStreamingQuery.exception.isDefined, "The query did not fail.")
+      }
+      assert(execution.isCompleted, "The stream was not classified as ended once its query failed.")
+      assert(execution.exception.isDefined, "The stream's failure was not recorded.")
+    } finally {
+      awaitReleased.countDown()
+      PipelineRunStopSuite.failTasks = false
+    }
+  }
+
+  test("a table setup that throws after a pending reset interrupt ends the run as CANCELED") {
+    resetGate()
+    releaseGate()
+    val input = newStreamingInput()
+    def pipeline: DataflowGraph = streamingPipeline(input, "held_stream").toDataflowGraph
+    val root = Files.createTempDirectory("reset-setup-checkpoints").toFile.getCanonicalPath
+    val tableName = fullyQualifiedIdentifier("held_stream").quotedString
+    spark.conf.set("fs.file.impl", classOf[HoldingLocalFileSystem].getName)
+    spark.conf.set("fs.file.impl.disable.cache", "true")
+    try {
+      // A first run that completes, so that the full refresh has a table to truncate.
+      val firstRun = TestPipelineUpdateContext(spark, pipeline, root)
+      firstRun.pipelineExecution.runPipeline()
+      assert(runStates(firstRun) == Seq(RunState.COMPLETED))
+      assert(spark.table(tableName).count() > 0L, "The first run wrote no rows.")
+
+      // The first checkpoint the reset creates interrupts the run's thread, so the interrupt is
+      // pending when the reset returns. The table setup then fails to delete the table's data.
+      PipelineRunStopSuite.interruptCheckpointMkdirs = true
+      PipelineRunStopSuite.failTableDeletes = true
+      val fullRefresh = TestPipelineUpdateContext(
+        spark, pipeline, root, fullRefreshTables = AllTables)
+      val (runner, runError) = runInThread(fullRefresh.pipelineExecution.runPipeline())
+      runner.join(60 * 1000)
+      assert(!runner.isAlive, "The full refresh did not return.")
+      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+      assert(runStates(fullRefresh) == Seq(RunState.CANCELED))
+      assert(spark.table(tableName).count() > 0L, "The failed table setup truncated the table.")
+      val started = flowStatuses(fullRefresh).filter { status =>
+        status == FlowStatus.STARTING || status == FlowStatus.RUNNING
+      }
+      assert(started.isEmpty, s"A flow started: $started")
+    } finally {
+      PipelineRunStopSuite.interruptCheckpointMkdirs = false
+      PipelineRunStopSuite.failTableDeletes = false
+      spark.conf.unset("fs.file.impl")
+      spark.conf.unset("fs.file.impl.disable.cache")
+    }
+  }
+
+  test("an interrupted wait for a run's completion returns at once, and keeps the interrupt") {
+    resetGate()
+    val input = newStreamingInput()
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "waited_stream").toDataflowGraph,
+      storageRoot)
+    val reported = new CountDownLatch(1)
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = _ => reported.countDown())
+    graphExecution.start()
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+
+    // The waiter is interrupted before it waits, so its wait ends at once and keeps the interrupt.
+    @volatile var waitError: Throwable = null
+    @volatile var waitInterruptKept = false
+    val waiter = new Thread(() => {
+      Thread.currentThread().interrupt()
+      try graphExecution.awaitCompletion()
+      catch { case e: Throwable => waitError = e }
+      waitInterruptKept = Thread.interrupted()
+    })
+    waiter.start()
+    waiter.join(60 * 1000)
+    assert(!waiter.isAlive, "The interrupted wait never returned.")
+    assert(reported.getCount == 1, "The run reported while its stream was still held.")
+    assert(waitError.isInstanceOf[InterruptedException], s"The wait threw $waitError.")
+    assert(waitInterruptKept, "The wait did not keep the waiter's interrupt.")
+
+    releaseGate()
+    assert(reported.await(60, TimeUnit.SECONDS), "The run did not report after its stream.")
+    graphExecution.awaitCompletion()
   }
 
   test("an interrupted wait for a failed stop returns at once, and the run reports the failure") {

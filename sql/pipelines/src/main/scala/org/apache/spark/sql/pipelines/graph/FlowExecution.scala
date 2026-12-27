@@ -218,6 +218,14 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
 
   @volatile private var _streamingQuery: Option[StreamingQuery] = None
 
+  /**
+   * A stream's result is its query's. The status future completes only after the query's
+   * `awaitTermination` returns, which can be after the query has ended, so the query alone decides.
+   */
+  override def isCompleted: Boolean = _streamingQuery.exists(!_.isActive)
+
+  override def exception: Option[Throwable] = _streamingQuery.flatMap(_.exception)
+
   /** Stops the stream, waiting for it up to the termination timeout. */
   override def stop(): Unit = {
     super.stop()

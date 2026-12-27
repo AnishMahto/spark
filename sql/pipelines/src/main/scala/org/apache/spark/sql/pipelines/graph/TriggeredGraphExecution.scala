@@ -542,7 +542,9 @@ class TriggeredGraphExecution(
   }
 
   override def awaitCompletion(): Unit = {
-    topologicalExecutionThread.foreach(_.join)
+    topologicalExecutionThread.foreach { thread =>
+      TriggeredGraphExecution.keepingInterrupt(thread.join())
+    }
   }
 
   private[graph] def awaitCompletionUninterruptibly(): Unit = {
@@ -610,18 +612,25 @@ case class TriggeredFailureInfo(
 object TriggeredGraphExecution {
 
   /**
+   * Runs a wait on a run, whose caller is not the run's caller: an interrupt ends the wait, and the
+   * caller keeps the interrupt.
+   */
+  private[graph] def keepingInterrupt[T](wait: => T): T = {
+    try wait
+    catch {
+      case e: InterruptedException =>
+        Thread.currentThread().interrupt()
+        throw e
+    }
+  }
+
+  /**
    * Waits for a run to report its outcome after a stop. Giving up leaves the run to report once its
    * control thread, or its setup, reaches the stop. An interrupt ends the wait, and the caller
    * keeps the interrupt.
    */
   private[graph] def awaitDone(doneSignal: CountDownLatch, timeoutMs: Long): Unit = {
-    val reported =
-      try doneSignal.await(timeoutMs, TimeUnit.MILLISECONDS)
-      catch {
-        case e: InterruptedException =>
-          Thread.currentThread().interrupt()
-          throw e
-      }
+    val reported = keepingInterrupt(doneSignal.await(timeoutMs, TimeUnit.MILLISECONDS))
     if (!reported) {
       throw new TimeoutException("Failed to stop the update before the termination timeout.")
     }
