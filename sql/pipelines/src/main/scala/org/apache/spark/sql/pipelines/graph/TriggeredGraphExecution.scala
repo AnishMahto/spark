@@ -124,8 +124,9 @@ class TriggeredGraphExecution(
     } catch {
       case e: RunTerminationException => e.reason
       case e: Throwable if Utils.isFatalError(e) =>
-        // The run is reported before a fatal error propagates, so it is never left unreported.
-        reportTerminalOutcome(outcomeOfWindDown(reason))
+        // A fatal error fails the run whatever the stop, unless a flow failed to stop. The run is
+        // reported before the error propagates, so it is never left unreported.
+        reportTerminalOutcome(outcomeOfWindDown(UnexpectedRunFailure()))
         throw e
       case e: Throwable =>
         logError(s"Exception thrown while stopping the update...", e)
@@ -342,7 +343,12 @@ class TriggeredGraphExecution(
     execution.markFinalEventDecided()
     execution.exception match {
       case None => recordSuccess(flowIdentifier)
-      case Some(e) => recordFailed(flowIdentifier = flowIdentifier, e = e)
+      case Some(e) =>
+        recordFailed(flowIdentifier = flowIdentifier, e = e)
+        // A fatal error fails the run without a retry, as a fatal error from a flow's start does.
+        // The rethrow ends the loop, so no other flow starts, and the run is reported by the catch
+        // of the thread, or by the wind-down of a stop.
+        if (Utils.isFatalError(e)) throw e
     }
   }
 

@@ -2961,7 +2961,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     withSQLConf(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
       val graph = initializeGraph(updateContext)
       // Creating the table has succeeded, so only the write's load of the table fails.
-      LinkageErrorTableProvider.failTableLoads = true
+      // scalastyle:off throwerror
+      LinkageErrorTableProvider.loadError =
+        Some(new LinkageError("The table provider cannot open a table."))
+      // scalastyle:on throwerror
       val graphExecution = new TriggeredGraphExecution(
         graph,
         updateContext,
@@ -2978,8 +2981,47 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         assert(terminal.exists(_.terminalState == RunState.FAILED), s"The run reported $terminal.")
       } finally {
         graphExecution.stop()
-        LinkageErrorTableProvider.failTableLoads = false
+        LinkageErrorTableProvider.loadError = None
       }
+    }
+  }
+
+  test("a fatal error from a batch write's asynchronous body fails the run without a retry") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "fatal_write_mv",
+        query = dfFlowFunc(spark.range(1).toDF()),
+        format = Option(classOf[LinkageErrorTableProvider].getName))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    @volatile var terminal: Option[RunTerminationReason] = None
+    val reported = new CountDownLatch(1)
+    val graph = initializeGraph(updateContext)
+    // Creating the table has succeeded, so only the write's load of the table fails. The default
+    // retry count is kept: a fatal error must not be retried.
+    // scalastyle:off throwerror
+    LinkageErrorTableProvider.loadError =
+      Some(new InternalError("The table provider cannot open a table."))
+    // scalastyle:on throwerror
+    val graphExecution = new TriggeredGraphExecution(
+      graph,
+      updateContext,
+      onCompletion = reason => {
+        terminal = Some(reason)
+        reported.countDown()
+      })
+    try {
+      graphExecution.start()
+      assert(
+        reported.await(60, TimeUnit.SECONDS),
+        "The run did not report after its write threw a fatal error.")
+      assert(terminal.exists(_.terminalState == RunState.FAILED), s"The run reported $terminal.")
+      assert(
+        progressOf(updateContext, "fatal_write_mv").count(_ == FlowStatus.RUNNING) == 1,
+        "The write was retried after a fatal error.")
+    } finally {
+      graphExecution.stop()
+      LinkageErrorTableProvider.loadError = None
     }
   }
 
@@ -3336,8 +3378,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
  * format fails with one.
  */
 /**
- * A table provider whose table loads throw a `LinkageError` once `failTableLoads` is set. It
- * accepts a schema, so that creating the table succeeds before the flag is set.
+ * A table provider whose table loads throw the error in `loadError` once it is set. It accepts a
+ * schema, so that creating the table succeeds before the error is set.
  */
 class LinkageErrorTableProvider extends TableProvider {
   // scalastyle:off throwerror
@@ -3350,16 +3392,15 @@ class LinkageErrorTableProvider extends TableProvider {
       schema: StructType,
       partitioning: Array[Transform],
       properties: java.util.Map[String, String]): Table = {
-    if (LinkageErrorTableProvider.failTableLoads) {
-      throw new LinkageError("The table provider cannot open a table.")
-    }
+    LinkageErrorTableProvider.loadError.foreach(error => throw error)
     new LinkageErrorTable(schema)
   }
   // scalastyle:on throwerror
 }
 
 object LinkageErrorTableProvider {
-  @volatile var failTableLoads: Boolean = false
+  /** The error that a table load throws once it is set. */
+  @volatile var loadError: Option[Throwable] = None
 }
 
 /** A table that reports the schema it was created with. */

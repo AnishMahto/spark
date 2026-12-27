@@ -24,7 +24,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
 import scala.util.{Failure, Success}
-import scala.util.control.NonFatal
+import scala.util.control.{ControlThrowable, NonFatal}
 
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.{Dataset, Row}
@@ -132,7 +132,11 @@ trait FlowExecution {
   }
 
   /** Returns an optional exception that occurred during execution, if any. */
-  def exception: Option[Throwable] = _attempt.flatMap(_.value).flatMap(_.failed.toOption)
+  def exception: Option[Throwable] = _attempt.flatMap(_.value).flatMap(_.failed.toOption).map {
+    // Undoes the wrapping that `completingFuture` applies, so that the error's own class is seen.
+    case wrapped: SparkFatalException => wrapped.throwable
+    case error => error
+  }
 
   /**
    * Executes this FlowExecution synchronously to perform its intended update.
@@ -199,15 +203,21 @@ object FlowExecution {
   /**
    * Runs `body` in a future that always completes, so that a waiter never waits for a body that has
    * already exited. Scala's `Future` leaves it incomplete when `body` throws an error that
-   * `NonFatal` rejects, such as a `LinkageError`. Any error becomes the future's failure, which
-   * Scala boxes in an `ExecutionException` when the error is an `Error`.
+   * `NonFatal` rejects, such as a `LinkageError`. The errors that a promise boxes in an
+   * `ExecutionException`, which hides them from `Utils.isFatalError`, are wrapped in a
+   * `SparkFatalException`: `Error`, `InterruptedException` and `ControlThrowable`. Other errors are
+   * passed as they are. `FlowExecution.exception` unwraps the wrapper.
    */
   private[graph] def completingFuture[T](body: => T)(implicit ec: ExecutionContext): Future[T] = {
     val promise = Promise[T]()
     ec.execute(() => {
       promise.complete(
         try Success(body)
-        catch { case e: Throwable => Failure(e) })
+        catch {
+          case e @ (_: Error | _: InterruptedException | _: ControlThrowable) =>
+            Failure(new SparkFatalException(e))
+          case e: Throwable => Failure(e)
+        })
     })
     promise.future
   }
