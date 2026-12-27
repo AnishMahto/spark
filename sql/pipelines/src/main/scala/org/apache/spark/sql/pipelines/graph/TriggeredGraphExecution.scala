@@ -283,10 +283,10 @@ class TriggeredGraphExecution(
             }
           }
         } catch {
-          // A failure to start is the flow's failure, recorded here once. An interrupt or a fatal
-          // error is recorded the same way, and then fails the run, as it did before.
+          // A failure to start is the flow's failure, recorded here once, at ERROR even when a
+          // retry follows. An interrupt or a fatal error is recorded likewise and fails the run.
           case ex: Throwable =>
-            recordFailed(flowIdentifier, ex)
+            recordFailed(flowIdentifier, ex, failedToStart = true)
             if (!NonFatal(ex)) throw ex
         }
       }
@@ -343,10 +343,13 @@ class TriggeredGraphExecution(
    * Record the specified flow as failed and any downstream flows as failed.
    *
    * @param e The error that caused the query to fail.
+   * @param failedToStart Whether the flow failed to start. Such a failure is logged at ERROR even
+   *                      when a retry follows.
    */
   private def recordFailed(
       flowIdentifier: TableIdentifier,
-      e: Throwable
+      e: Throwable,
+      failedToStart: Boolean = false
   ): Unit = {
     logError(log"Flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)} failed", e)
     concurrencyLimit.synchronized {
@@ -383,7 +386,7 @@ class TriggeredGraphExecution(
           env.flowProgressEventLogger.recordFailed(
             flow = flow,
             exception = e,
-            logAsWarn = true
+            logAsWarn = !failedToStart
           )
         }
       )
@@ -391,7 +394,7 @@ class TriggeredGraphExecution(
       env.flowProgressEventLogger.recordFailed(
         flow = flow,
         exception = e,
-        logAsWarn = !failureTracker(flowIdentifier).nonRetryable
+        logAsWarn = !failedToStart && !failureTracker(flowIdentifier).nonRetryable
       )
     }
 

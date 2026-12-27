@@ -32,8 +32,8 @@ import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.common.{FlowStatus, RunState}
-import org.apache.spark.sql.pipelines.logging.{FlowProgress, FlowProgressEventLogger, PipelineEvent,
-  RunProgress, StreamListener}
+import org.apache.spark.sql.pipelines.logging.{EventLevel, FlowProgress, FlowProgressEventLogger,
+  PipelineEvent, RunProgress, StreamListener}
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.streaming.{StreamingQueryListener, Trigger}
 import org.apache.spark.sql.test.SharedSparkSession
@@ -1963,6 +1963,18 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       .collect { case FlowProgress(status) => status }
   }
 
+  /** The levels of a flow's FAILED events, in order. */
+  private def failureLevels(
+      updateContext: TestPipelineUpdateContext,
+      name: String): Seq[EventLevel] = {
+    val flowName = fullyQualifiedIdentifier(name).unquotedString
+    updateContext.eventBuffer.getEvents
+      .filter { event =>
+        event.origin.flowName.contains(flowName) && event.details == FlowProgress(FlowStatus.FAILED)
+      }
+      .map(_.level)
+  }
+
   /**
    * Runs a pipeline with one flow whose first start fails inside the planning of the start, and
    * whose retry runs. Returns the run's events and the outcomes its callback received.
@@ -2071,6 +2083,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(
       statuses.count(_ == FlowStatus.FAILED) == 1 && statuses.count(_ == FlowStatus.COMPLETED) == 1,
       s"The flow's events were $statuses.")
+    val levels = failureLevels(updateContext, "retried_flow")
+    assert(levels == Seq(EventLevel.ERROR), s"The failed start was logged at $levels.")
   }
 
   test("a batch flow whose startup fails records one FAILED event, and its retry runs") {
@@ -2080,6 +2094,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(
       statuses.count(_ == FlowStatus.FAILED) == 1 && statuses.count(_ == FlowStatus.COMPLETED) == 1,
       s"The flow's events were $statuses.")
+    val levels = failureLevels(updateContext, "retried_flow")
+    assert(levels == Seq(EventLevel.ERROR), s"The failed start was logged at $levels.")
   }
 
   test("an interrupt of the scheduling thread in a flow's startup fails the flow and the run") {
