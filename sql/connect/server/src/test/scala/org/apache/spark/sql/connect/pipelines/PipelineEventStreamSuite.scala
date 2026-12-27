@@ -136,8 +136,9 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
 
   test("a stopped run whose flow fails to stop ends the client's StartRun with the failure") {
     Seq[(String, SparkConnectClient => Unit, String)](
-      // Releasing the session stops the run, and the run's failure is the request's error.
-      ("session release", _ => getDefaultSessionHolder.removeAllPipelineExecutions(),
+      // Removing the pipeline executions stops the run, and the run's failure is the request's
+      // error.
+      ("pipeline removal", _ => getDefaultSessionHolder.removeAllPipelineExecutions(),
         "PIPELINE_RUN_FAILED"),
       // An interrupted request ends with the cancellation error, whatever the run's error was.
       ("interrupt", client => client.interruptAll(), "OPERATION_CANCELED")
@@ -198,7 +199,7 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
             }
             val message = Option(error.getMessage).getOrElse("")
             assert(message.contains(expectedError), s"After a $kind, the client got: $error")
-            if (kind == "session release") {
+            if (kind == "pipeline removal") {
               assert(message.contains("`default`.`b`"), s"The client got: $error")
             }
             val messages = capturedEvents.map(_.getMessage)
