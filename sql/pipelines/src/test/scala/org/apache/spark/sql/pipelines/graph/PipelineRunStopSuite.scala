@@ -765,6 +765,47 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     graphExecution.stop()
   }
 
+  test("an interrupted wait for a failed stop reports FailureStoppingFlow when the run reports") {
+    val input = newStreamingInput()
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "blocked_stream").toDataflowGraph,
+      storageRoot)
+    val stopEntered = new CountDownLatch(1)
+    val releaseStop = new CountDownLatch(1)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+      override def stopFlow(pf: FlowExecution): Unit = {
+        stopEntered.countDown()
+        assert(releaseStop.await(60, TimeUnit.SECONDS), "The stop was never released.")
+        throw new IllegalStateException("The flow cannot be stopped.")
+      }
+    }
+    graphExecution.start()
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+    val stopper = new Thread(() => {
+      try graphExecution.stop()
+      catch { case _: RunTerminationException => }
+    })
+    stopper.start()
+    assert(stopEntered.await(60, TimeUnit.SECONDS), "The stop never started.")
+
+    // The caller is interrupted before it waits. The wait must not return before the run reports.
+    Thread.currentThread().interrupt()
+    releaseStop.countDown()
+    val thrown = intercept[RunTerminationException] {
+      graphExecution.awaitStoppedUninterruptibly(System.nanoTime() + TimeUnit.SECONDS.toNanos(60))
+    }
+    stopper.join(60 * 1000)
+    val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier("blocked_stream")))
+    assert(thrown.reason == expected, s"The wait threw ${thrown.reason}.")
+    assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
+    assert(Thread.interrupted(), "The wait cleared the caller's interrupt.")
+  }
+
   test("a flow that finishes while the run is stopped leaves the run canceled") {
     resetGate()
     val pipelineDef = new TestGraphRegistrationContext(spark) {

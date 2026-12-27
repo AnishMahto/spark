@@ -576,6 +576,19 @@ class TriggeredGraphExecution(
     }
   }
 
+  /**
+   * Waits like [[awaitStopped]], but keeps waiting through interrupts of the caller until the
+   * deadline. The outcome is the same: a flow that failed to stop fails the stop.
+   */
+  private[graph] def awaitStoppedUninterruptibly(deadlineNanos: Long): Unit = {
+    if (!onControlThread && !Thread.holdsLock(env.flowProgressEventLogger)) {
+      TriggeredGraphExecution.awaitDoneUninterruptibly(doneSignal, deadlineNanos)
+      if (flowsFailedToStop.nonEmpty) {
+        throw RunTerminationException(FailureStoppingFlow(flowsFailedToStop))
+      }
+    }
+  }
+
   private def onControlThread: Boolean = topologicalExecutionThread.contains(Thread.currentThread())
 
   override def getRunTerminationReason: RunTerminationReason = {
@@ -614,6 +627,19 @@ object TriggeredGraphExecution {
    */
   private[graph] def awaitDone(doneSignal: CountDownLatch, timeoutMs: Long): Unit = {
     if (!doneSignal.await(timeoutMs, TimeUnit.MILLISECONDS)) {
+      throw new TimeoutException("Failed to stop the update before the termination timeout.")
+    }
+  }
+
+  /** Waits like [[awaitDone]], but keeps waiting through interrupts until the deadline. */
+  private[graph] def awaitDoneUninterruptibly(
+      doneSignal: CountDownLatch,
+      deadlineNanos: Long): Unit = {
+    val reported = Uninterruptibles.awaitUninterruptibly(
+      doneSignal,
+      deadlineNanos - System.nanoTime(),
+      TimeUnit.NANOSECONDS)
+    if (!reported) {
       throw new TimeoutException("Failed to stop the update before the termination timeout.")
     }
   }
