@@ -111,7 +111,8 @@ class TriggeredGraphExecution(
   /**
    * The outcome of a run that failed or was stopped, from the `reason` decided when that was
    * observed. A stop that arrives during the wind-down does not change it, as on the success path.
-   * A flow that failed to stop still makes the run FAILED, since its work may still be running.
+   * A flow that failed to stop still makes the run FAILED, whether or not its work changes
+   * data, since its work may still be running.
    */
   private def outcomeOfWindDown(reason: RunTerminationReason): RunTerminationReason = {
     if (flowsFailedToStop.nonEmpty) FailureStoppingFlow(flowsFailedToStop) else reason

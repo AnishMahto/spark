@@ -10947,7 +10947,9 @@ object SQLConf {
     buildConf("spark.sql.pipelines.timeoutMsForTerminationJoinAndLock")
       .internal()
       .doc("Timeout in milliseconds for the graceful end of a stop of a run or of one of its " +
-        "flows, of a session close, and of a resolution that its caller interrupted. " +
+        "flows, of each run's stop wait during a session close, and of a resolution that its " +
+        "caller interrupted. Each wait is bounded on its own, so the waits for several runs in " +
+        "a session close can add up, and the close has no overall deadline from this setting. " +
         "A timeout bounds graceful termination: once it runs out, the operation that timed " +
         "out reports its own failure, and the owner's teardown still cleans up as much as it " +
         "reasonably can.")
