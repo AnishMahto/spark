@@ -469,7 +469,7 @@ class TriggeredGraphExecution(
                 stopFlow(f)
                 None
               } catch {
-                case e if NonFatal(e) || e.isInstanceOf[InterruptedException] => Some(f.identifier)
+                case e: Throwable if !Utils.isFatalError(e) => Some(f.identifier)
               }
             }
           }
@@ -502,7 +502,7 @@ class TriggeredGraphExecution(
    */
   private def recordDuringStop(flowIdentifier: TableIdentifier)(record: => Unit): Unit = {
     try record catch {
-      case e if NonFatal(e) || e.isInstanceOf[InterruptedException] =>
+      case e: Throwable if !Utils.isFatalError(e) =>
         logWarning(
           log"Failed to record an event of flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)}", e)
     }

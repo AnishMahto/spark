@@ -17,13 +17,12 @@
 
 package org.apache.spark.sql.pipelines.graph
 
-import scala.util.control.NonFatal
-
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.logging.StreamListener
 import org.apache.spark.sql.streaming.Trigger
+import org.apache.spark.util.Utils
 
 abstract class GraphExecution(
     val graphForExecution: DataflowGraph,
@@ -129,7 +128,7 @@ abstract class GraphExecution(
     } catch {
       // The flow has stopped, so a failing STOPPED callback does not make it fail to stop. It is
       // logged as a failing SKIPPED callback is, and does not change the run's outcome.
-      case e if NonFatal(e) || e.isInstanceOf[InterruptedException] =>
+      case e: Throwable if !Utils.isFatalError(e) =>
         logWarning(
           log"Failed to record that ${MDC(LogKeys.FLOW_NAME, pf.identifier)} was stopped", e)
     }
