@@ -491,8 +491,9 @@ class TriggeredGraphExecution(
     // after the stop. A flow whose execution has ended records its own result after the stops.
     val (ended, running) =
       flowsWithState(StreamState.RUNNING).partition(flowExecutions(_).isCompleted)
-    // One thread per running flow, so that a stop or a STOPPED callback that blocks holds only its
-    // own flow, and every running flow starts stopping at once.
+    // One thread per running flow, so that every running flow's stop starts at once. Recording a
+    // STOPPED event holds the event logger, so the callbacks run one at a time, and a stop that is
+    // waiting to record holds only its own thread.
     val stopPool = ThreadUtils.newDaemonCachedThreadPool("stop-flow", math.max(running.size, 1))
     val stopOutcomes = try {
       val flowNames = running.toSeq

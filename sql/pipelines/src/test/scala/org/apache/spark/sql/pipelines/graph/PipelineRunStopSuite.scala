@@ -148,6 +148,62 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   /**
+   * Returns the query as a proxy whose `awaitTermination` calls the query's own first, and only
+   * then holds the call until the gate is released. `terminated` counts down once the query has
+   * terminated, so a test knows the query has ended while its attempt's result is still held.
+   */
+  private def queryHeldAfterTermination(
+      query: StreamingQuery,
+      terminated: CountDownLatch,
+      gate: CountDownLatch): StreamingQuery = {
+    val handler = new InvocationHandler {
+      override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
+        if (method.getName == "awaitTermination" && method.getParameterCount == 0) {
+          val outcome: Either[Throwable, AnyRef] =
+            try Right(method.invoke(query))
+            catch { case e: InvocationTargetException => Left(e.getCause) }
+          terminated.countDown()
+          assert(gate.await(60, TimeUnit.SECONDS), "The awaitTermination was never released.")
+          outcome match {
+            case Right(result) => result
+            case Left(error) => throw error
+          }
+        } else {
+          try method.invoke(query, Option(args).getOrElse(Array.empty[AnyRef]): _*)
+          catch { case e: InvocationTargetException => throw e.getCause }
+        }
+      }
+    }
+    val queryClass = classOf[StreamingQuery]
+    Proxy.newProxyInstance(queryClass.getClassLoader, Array(queryClass), handler)
+      .asInstanceOf[StreamingQuery]
+  }
+
+  /**
+   * Returns the query as a proxy whose `stop` reports that it was entered and then holds until the
+   * gate is released. A held stop keeps its stop-pool thread, so a test can count the stops that
+   * have started while they are held.
+   */
+  private def queryWithHeldStop(
+      query: StreamingQuery,
+      entered: CountDownLatch,
+      gate: CountDownLatch): StreamingQuery = {
+    val handler = new InvocationHandler {
+      override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
+        if (method.getName == "stop" && method.getParameterCount == 0) {
+          entered.countDown()
+          assert(gate.await(60, TimeUnit.SECONDS), "The stop was never released.")
+        }
+        try method.invoke(query, Option(args).getOrElse(Array.empty[AnyRef]): _*)
+        catch { case e: InvocationTargetException => throw e.getCause }
+      }
+    }
+    val queryClass = classOf[StreamingQuery]
+    Proxy.newProxyInstance(queryClass.getClassLoader, Array(queryClass), handler)
+      .asInstanceOf[StreamingQuery]
+  }
+
+  /**
    * A streaming table write for the flow, built as the planner builds it. `wrap` changes the query
    * that the write starts, so a test can change what the query reports.
    */
@@ -879,7 +935,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     graphExecution.stop()
   }
 
-  test("a stop after a stream's query terminates, before its result, records STOPPED") {
+  test("a stop after a stream's query terminates, before its result, records STOPPED once") {
     val input = newStreamingInput()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(
@@ -887,28 +943,41 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         query = Option(dfFlowFunc(input.toDF().filter(failingWhileSetUdf(col("value"))))))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val terminated = new CountDownLatch(1)
     val awaitReleased = new CountDownLatch(1)
-    val execution = streamWriteOf(
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    // The scheduler starts the flow, as it does in a run, with a query that is held after it has
+    // terminated and before its result is published.
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
       updateContext,
-      "stopped_after_termination",
-      Trigger.AvailableNow(),
-      query => queryWithFakes(query, awaitTerminationGate = Some(awaitReleased)))
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+      override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+        val execution = streamWriteOf(
+          updateContext,
+          "stopped_after_termination",
+          Trigger.AvailableNow(),
+          query => queryHeldAfterTermination(query, terminated, awaitReleased))
+        updateContext.flowProgressEventLogger.recordStart(execution)
+        flowExecutions.put(flow.identifier, execution)
+        execution.executeAsync()
+        Option(execution)
+      }
+    }
     PipelineRunStopSuite.failTasks = true
     try {
-      execution.executeAsync()
-      eventually(timeout(Span(60, Seconds))) {
-        val query = execution.getStreamingQuery
-        assert(query.exception.isDefined, "The query did not fail.")
-        assert(spark.streams.get(query.id) == null, "The query is still registered.")
-      }
-      // The query has terminated, but its result is published only after awaitTermination returns,
-      // so the attempt still looks running. A stop in this window records STOPPED. This is the
-      // accepted race in the description's teardown limitation: one final event, and no later one.
-      assert(!execution.isCompleted, "The attempt was published before awaitTermination returned.")
-      execution.stop()
+      graphExecution.start()
+      assert(terminated.await(60, TimeUnit.SECONDS), "The query did not terminate.")
+      // The query has terminated, but its attempt's result is published only after awaitTermination
+      // returns, so the attempt still looks running. The scheduler stops it, and the stop records
+      // STOPPED. This is the accepted race in the description's teardown limitation.
+      graphExecution.stop()
       awaitReleased.countDown()
-      val result = ThreadUtils.awaitResult(execution.getFuture, Duration(60, TimeUnit.SECONDS))
-      assert(result == ExecutionResult.STOPPED, s"The attempt ended as $result.")
+      awaitCondition("The run did not report.")(terminalReasons.nonEmpty)
+      val statuses = progressOf(updateContext, "stopped_after_termination")
+      assert(statuses.count(_ == FlowStatus.STOPPED) == 1, s"The flow's statuses were $statuses.")
+      assert(statuses.last == FlowStatus.STOPPED, s"The flow recorded $statuses after STOPPED.")
+      assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
     } finally {
       awaitReleased.countDown()
       PipelineRunStopSuite.failTasks = false
@@ -3108,8 +3177,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("a stop reaches every running flow when more flows run than the default limit") {
-    // Each flow's batch holds in its UDF until the gate opens, so every flow is still running when
-    // the stop starts. A flow whose attempt has ended records its own result instead of STOPPED.
+    // Each flow's stream holds in its UDF until the gate opens, so every flow is still running when
+    // the stop starts. Each stream's stop is held inside its query, so a stop that has started
+    // keeps its stop-pool thread until the test releases it. Every flow's stop must start while
+    // they are held.
     resetGate()
     val flowCount = 17
     val input = newStreamingInput()
@@ -3120,29 +3191,33 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           query = Option(dfFlowFunc(input.toDF().filter(blockingUdf(col("value"))))))
       }
     }
-    // Each STOPPED callback is held until the test releases it. A held callback holds the stop-pool
-    // thread of its flow, so every flow reaches its callback only if each stop has its own thread.
-    val stoppedEntered = new CountDownLatch(flowCount)
-    val releaseStopped = new CountDownLatch(1)
+    // Production records every event through one event logger, so the test uses one too.
     val updateContext = new TestPipelineUpdateContext(
       spark,
       pipelineDef.toDataflowGraph,
       storageRoot) {
-      override val eventCallback: PipelineEvent => Unit = { event =>
-        eventBuffer.addEvent(event)
-        if (event.details == FlowProgress(FlowStatus.STOPPED)) {
-          stoppedEntered.countDown()
-          releaseStopped.await(60, TimeUnit.SECONDS)
-        }
-      }
+      private lazy val sharedLogger = new FlowProgressEventLogger(eventCallback = eventCallback)
+      override def flowProgressEventLogger: FlowProgressEventLogger = sharedLogger
     }
-    withSQLConf(
-      SQLConf.PIPELINES_MAX_CONCURRENT_FLOWS.key -> (flowCount + 3).toString,
-      SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "120000") {
+    val stopsEntered = new CountDownLatch(flowCount)
+    val releaseStops = new CountDownLatch(1)
+    withSQLConf(SQLConf.PIPELINES_MAX_CONCURRENT_FLOWS.key -> (flowCount + 3).toString) {
       val graphExecution = new TriggeredGraphExecution(
         initializeGraph(updateContext),
         updateContext,
-        onCompletion = _ => ())
+        onCompletion = _ => ()) {
+        override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+          val execution = streamWriteOf(
+            updateContext,
+            flow.identifier.table,
+            Trigger.AvailableNow(),
+            query => queryWithHeldStop(query, stopsEntered, releaseStops))
+          updateContext.flowProgressEventLogger.recordStart(execution)
+          flowExecutions.put(flow.identifier, execution)
+          execution.executeAsync()
+          Option(execution)
+        }
+      }
       try {
         graphExecution.start()
         awaitCondition("The flows did not all start.")(
@@ -3151,14 +3226,18 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         val stopper = new Thread(() => graphExecution.stop())
         stopper.start()
         assert(
-          stoppedEntered.await(30, TimeUnit.SECONDS),
-          s"Only ${flowCount - stoppedEntered.getCount} of $flowCount flows reached their " +
-          "STOPPED event while the callbacks were held.")
-        releaseStopped.countDown()
+          stopsEntered.await(30, TimeUnit.SECONDS),
+          s"Only ${flowCount - stopsEntered.getCount} of $flowCount stops started while the " +
+          "others were held.")
+        releaseStops.countDown()
         stopper.join(60 * 1000)
-        assert(!stopper.isAlive, "The stop did not return after its callbacks were released.")
+        assert(!stopper.isAlive, "The stop did not return after its stops were released.")
+        (1 to flowCount).foreach { i =>
+          val statuses = progressOf(updateContext, s"blocked_stream_$i")
+          assert(statuses.last == FlowStatus.STOPPED, s"Flow $i recorded $statuses.")
+        }
       } finally {
-        releaseStopped.countDown()
+        releaseStops.countDown()
         releaseGate()
         graphExecution.stop()
       }
