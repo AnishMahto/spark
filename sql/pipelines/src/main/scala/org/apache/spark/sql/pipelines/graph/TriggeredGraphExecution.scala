@@ -452,11 +452,10 @@ class TriggeredGraphExecution(
   /** Stops the running flows and skips the queued ones. Runs on the control thread. */
   private def stopInternal(): Unit = {
     super.stop()
-    // A flow whose execution has ended records its own result, as the poll does. Each flow still
-    // running is stopped, and is recorded as STOPPED whatever its write does after the stop.
+    // Each flow still running is stopped first, and is recorded as STOPPED whatever its write does
+    // after the stop. A flow whose execution has ended records its own result after the stops.
     val (ended, running) =
       flowsWithState(StreamState.RUNNING).partition(flowExecutions(_).isCompleted)
-    ended.foreach(recordEnded)
     // 16 is the default of maxConcurrentFlows, so that by default all flows are stopped at once.
     val stopPool = ThreadUtils.newDaemonCachedThreadPool("stop-flow", 16)
     flowsFailedToStop = try {
@@ -479,23 +478,33 @@ class TriggeredGraphExecution(
     } finally {
       stopPool.shutdown()
     }
+    ended.foreach(flowIdentifier => recordDuringStop(flowIdentifier)(recordEnded(flowIdentifier)))
     // A flow waiting to retry keeps its last FAILED event. Its retry never started, and the run's
     // CANCELED says so.
     flowsWithState(StreamState.QUEUED).foreach { flowIdentifier =>
       pipelineState.put(flowIdentifier, StreamState.SKIPPED)
-      try {
+      recordDuringStop(flowIdentifier) {
         env.flowProgressEventLogger.recordSkippedOnStop(
           graphForExecution.resolvedFlow(flowIdentifier))
-      } catch {
-        // A failing event callback must not change the run's outcome.
-        case e if NonFatal(e) || e.isInstanceOf[InterruptedException] =>
-          logWarning(log"Failed to record that ${MDC(LogKeys.FLOW_NAME, flowIdentifier)} " +
-            log"was skipped", e)
       }
     }
 
+    // The outcome depends only on the flows' stops, so a recording above that threw does not
+    // change it.
     if (flowsFailedToStop.nonEmpty) {
       throw RunTerminationException(FailureStoppingFlow(flowsFailedToStop))
+    }
+  }
+
+  /**
+   * Records an event while a stop is in progress. A callback that throws is logged, and does not
+   * change the run's outcome, which the stop of the flows decides.
+   */
+  private def recordDuringStop(flowIdentifier: TableIdentifier)(record: => Unit): Unit = {
+    try record catch {
+      case e if NonFatal(e) || e.isInstanceOf[InterruptedException] =>
+        logWarning(
+          log"Failed to record an event of flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)}", e)
     }
   }
 

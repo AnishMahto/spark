@@ -861,6 +861,56 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
   }
 
+  test("a stop stops a running flow before a callback that throws for an ended flow is recorded") {
+    resetGate()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView("ended_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
+      registerMaterializedView(
+        "held_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
+      )
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.COMPLETED)) {
+          throw new IllegalStateException("The callback failed.")
+        }
+      }
+    }
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    @volatile var heldStoppedAtReport = false
+    withSQLConf(SQLConf.PIPELINES_STREAM_STATE_POLLING_INTERVAL.key -> "60") {
+      val graphExecution = new TriggeredGraphExecution(
+        initializeGraph(updateContext),
+        updateContext,
+        onCompletion = reason => {
+          terminalReasons = terminalReasons :+ reason
+          heldStoppedAtReport = progressOf(updateContext, "held_mv").contains(FlowStatus.STOPPED)
+        })
+      graphExecution.start()
+      assert(
+        PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+        "The held write never started.")
+      // The poll interval is long, so the stop, not the poll, records the write that ended.
+      awaitCondition("The write never ended.")(
+        graphExecution.flowExecutions
+          .get(fullyQualifiedIdentifier("ended_mv"))
+          .exists(_.isCompleted))
+      graphExecution.stop()
+    }
+    assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+    assert(heldStoppedAtReport, "The running flow was not stopped before the run reported.")
+    val heldStatuses = progressOf(updateContext, "held_mv")
+    assert(
+      heldStatuses.count(_ == FlowStatus.STOPPED) == 1 &&
+        !heldStatuses.contains(FlowStatus.COMPLETED),
+      s"The running flow's events were $heldStatuses.")
+  }
+
   test("a stop that times out leaves the flows and the report to the control thread") {
     // The control thread hangs in the second stream's startup, past the stop's timeout.
     resetGate()
