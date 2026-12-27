@@ -40,7 +40,7 @@ import org.apache.spark.sql.pipelines.autocdc.{
 import org.apache.spark.sql.pipelines.graph.QueryOrigin.ExceptionHelpers
 import org.apache.spark.sql.pipelines.util.SparkSessionUtils
 import org.apache.spark.sql.streaming.{OutputMode, StreamingQuery, Trigger}
-import org.apache.spark.util.ThreadUtils
+import org.apache.spark.util.{SparkFatalException, ThreadUtils}
 
 /**
  * A flow's execution may complete for two reasons:
@@ -217,7 +217,18 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
     super.stop()
     _streamingQuery.foreach { query =>
       val timeoutMs = spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
-      ThreadUtils.awaitResult(Future(query.stop()), Duration(timeoutMs, TimeUnit.MILLISECONDS))
+      ThreadUtils.awaitResult(
+        Future {
+          try {
+            query.stop()
+          } catch {
+            // A future whose body throws an error that NonFatal rejects never completes, so the
+            // wait would time out instead of reporting the error. SparkFatalException carries it
+            // to awaitResult, which rethrows it.
+            case e: Throwable if !NonFatal(e) => throw new SparkFatalException(e)
+          }
+        },
+        Duration(timeoutMs, TimeUnit.MILLISECONDS))
     }
   }
 

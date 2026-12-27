@@ -329,12 +329,15 @@ class TriggeredGraphExecution(
    * Records the final event of a flow attempt whose execution has ended. Only the scheduling thread
    * records a final event, so a stop that comes later finds the attempt decided.
    */
-  private def recordEnded(flowIdentifier: TableIdentifier): Unit = {
+  private def recordEnded(
+      flowIdentifier: TableIdentifier,
+      skipDownstream: Boolean = true): Unit = {
     val execution = flowExecutions(flowIdentifier)
     execution.markFinalEventDecided()
     execution.exception match {
       case None => recordSuccess(flowIdentifier)
-      case Some(e) => recordFailed(flowIdentifier = flowIdentifier, e = e)
+      case Some(e) =>
+        recordFailed(flowIdentifier = flowIdentifier, e = e, skipDownstream = skipDownstream)
     }
   }
 
@@ -357,11 +360,14 @@ class TriggeredGraphExecution(
    * @param e The error that caused the query to fail.
    * @param failedToStart Whether the flow failed to start. Such a failure is logged at ERROR even
    *                      when a retry follows.
+   * @param skipDownstream Whether queued downstream flows are skipped now. A stop skips them
+   *                       with its own reason instead.
    */
   private def recordFailed(
       flowIdentifier: TableIdentifier,
       e: Throwable,
-      failedToStart: Boolean = false
+      failedToStart: Boolean = false,
+      skipDownstream: Boolean = true
   ): Unit = {
     logError(log"Flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)} failed", e)
     concurrencyLimit.synchronized {
@@ -412,7 +418,7 @@ class TriggeredGraphExecution(
 
     // Don't skip downstream outputs yet if this flow still has retries left and didn't fail
     // fatally.
-    if (!flowsQueuedForRetry().contains(flowIdentifier)) {
+    if (skipDownstream && !flowsQueuedForRetry().contains(flowIdentifier)) {
       graphForExecution
         .downstreamFlows(flowIdentifier)
         .intersect(graphForExecution.materializedFlowIdentifiers)
@@ -505,7 +511,10 @@ class TriggeredGraphExecution(
     stopOutcomes.collectFirst { case (_, Failure(e)) => e }.foreach { e =>
       throw Option(e.getCause).getOrElse(e)
     }
-    ended.foreach(flowIdentifier => recordDuringStop(flowIdentifier)(recordEnded(flowIdentifier)))
+    // The queued downstream flows are skipped below with the stop's reason, so an ended failure
+    // does not skip them first as an upstream failure.
+    ended.foreach(flowIdentifier =>
+      recordDuringStop(flowIdentifier)(recordEnded(flowIdentifier, skipDownstream = false)))
     // A flow waiting to retry keeps its last FAILED event. Its retry never started, and the run's
     // CANCELED says so.
     flowsWithState(StreamState.QUEUED).foreach { flowIdentifier =>

@@ -115,12 +115,19 @@ abstract class GraphExecution(
       case e: Throwable =>
         val message = s"Error stopping flow ${pf.identifier}"
         logError(message, e)
-        env.flowProgressEventLogger.recordFailed(
-          flow = flow,
-          exception = e,
-          logAsWarn = false,
-          messageOpt = Option(s"Flow '${pf.displayName}' has failed to stop.")
-        )
+        try {
+          env.flowProgressEventLogger.recordFailed(
+            flow = flow,
+            exception = e,
+            logAsWarn = false,
+            messageOpt = Option(s"Flow '${pf.displayName}' has failed to stop.")
+          )
+        } catch {
+          // The stop's error is the one the run reports, so a FAILED callback that also throws is
+          // attached to it. A fatal error from the callback still propagates.
+          case recordingError: Throwable if !Utils.isFatalError(recordingError) =>
+            e.addSuppressed(recordingError)
+        }
         throw e
     }
     try {
