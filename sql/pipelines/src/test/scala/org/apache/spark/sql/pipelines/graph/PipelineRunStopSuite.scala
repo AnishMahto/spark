@@ -1358,9 +1358,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       }
     }
     @volatile var streamsActiveAtReturn = true
+    @volatile var callerInterruptKept = false
     val (runner, runError) = runInThread {
       try updateContext.pipelineExecution.runPipeline()
-      finally streamsActiveAtReturn = spark.streams.active.nonEmpty
+      finally {
+        streamsActiveAtReturn = spark.streams.active.nonEmpty
+        callerInterruptKept = Thread.currentThread().isInterrupted
+      }
     }
     try {
       assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
@@ -1373,6 +1377,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       val states = runStates(updateContext)
       assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
       assert(!streamsActiveAtReturn, "runPipeline returned while the stream was active.")
+      assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
     } finally {
       releaseGate()
       runner.join(60 * 1000)

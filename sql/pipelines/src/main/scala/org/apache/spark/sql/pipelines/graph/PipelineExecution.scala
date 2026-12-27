@@ -99,9 +99,10 @@ class PipelineExecution(context: PipelineUpdateContext) {
       awaitCompletion()
     } catch {
       case _: InterruptedException if graphExecution.nonEmpty =>
-        // Spark Connect interrupts an operation to cancel it.
+        // Spark Connect interrupts an operation to cancel it. The caller keeps its interrupt.
         requestStop()
         graphExecution.foreach(_.awaitCompletionUninterruptibly())
+        Thread.currentThread().interrupt()
       case e: Throwable => finishRun(failedEvent(e))
     } finally leaveRun()
     graphExecution.foreach(_.awaitFinalEvents(FinalEventGracePeriodMs))
