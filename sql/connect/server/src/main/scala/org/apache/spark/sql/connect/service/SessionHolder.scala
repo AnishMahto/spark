@@ -399,7 +399,11 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     logInfo(
       log"Closing session with userId: ${MDC(LogKeys.USER_ID, userId)} and " +
         log"sessionId: ${MDC(LogKeys.SESSION_ID, sessionId)}")
-    closedTimeMs = Some(System.currentTimeMillis())
+    // Set under the cache's monitor, so that a registration either lands in the cache before the
+    // snapshot of the close, or fails.
+    pipelineExecutions.synchronized {
+      closedTimeMs = Some(System.currentTimeMillis())
+    }
 
     if (Utils.isTesting && eventManager.status == SessionStatus.Pending) {
       // Testing-only: Some sessions created by SparkConnectTestUtils.createDummySessionHolder are

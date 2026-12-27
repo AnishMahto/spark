@@ -276,9 +276,10 @@ class PipelineExecution(context: PipelineUpdateContext) {
 
   /**
    * Enters a stage under the lock, then runs its body, unless a stop has been requested. A pending
-   * interrupt of the caller is a stop here. A stop ends the run as CANCELED, and so does a step
-   * that the caller's interrupt cut short. Any other failure of the body propagates. `check` is
-   * false only at the one boundary without a stop check.
+   * interrupt of the caller is a stop here. A stop ends the run as CANCELED, and so does a failure
+   * of the body after a stop has been requested, or one that the caller's interrupt cut short. Any
+   * other failure of the body propagates. `check` is false only at the one boundary without a stop
+   * check.
    */
   private def stage[T](next: Lifecycle, check: Boolean = true)(body: => T): Option[T] = {
     val stopped = lock.synchronized {
@@ -292,13 +293,13 @@ class PipelineExecution(context: PipelineUpdateContext) {
     } else {
       // The boundary without a stop check runs its body with a pending interrupt cleared, so that a
       // reset which returns with the interrupt set does not cut the setup short. The interrupt is
-      // restored after the body. A body that throws while it was pending is a stop, as a body that
-      // throws with the interrupt set is, and the next stage's stop check honors it otherwise.
+      // restored after the body. A body that throws while a stop is pending, or while the interrupt
+      // was, ends the run as CANCELED. The next stage's stop check honors a stop otherwise.
       val deferred = !check && Thread.interrupted()
       try Some(body) catch {
-        case e: Throwable if deferred || interruptedBy(e) =>
-          // The interrupt stays with the caller.
-          Thread.currentThread().interrupt()
+        case e: Throwable if deferred || stopRequested || interruptedBy(e) =>
+          // The caller's interrupt, if it caused the failure, stays with the caller.
+          if (interruptedBy(e)) Thread.currentThread().interrupt()
           cancel()
           None
       } finally {

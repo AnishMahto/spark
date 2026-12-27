@@ -109,10 +109,10 @@ class TriggeredGraphExecution(
   }
 
   /**
-   * The outcome of a run that failed or was stopped, from the `reason` decided when that was
-   * observed. A stop that arrives during the wind-down does not change it, as on the success path.
-   * A flow is an atomic but cancellable data-mutating operation, so a flow that failed to stop may
-   * still change data, and it makes the run FAILED.
+   * The outcome of a run that failed or was stopped, from the `reason` decided when the run reached
+   * its outcome. A stop that arrives during the wind-down does not change it, as on the success
+   * path. A flow is an atomic but cancellable data-mutating operation, so a flow that failed to
+   * stop may still change data, and it makes the run FAILED.
    */
   private def outcomeOfWindDown(reason: RunTerminationReason): RunTerminationReason = {
     if (flowsFailedToStop.nonEmpty) FailureStoppingFlow(flowsFailedToStop) else reason
@@ -125,9 +125,8 @@ class TriggeredGraphExecution(
     } catch {
       case e: RunTerminationException => e.reason
       case e: Throwable if Utils.isFatalError(e) =>
-        // A fatal error fails the run whatever the stop, unless a flow failed to stop. The run is
-        // reported before the error propagates, so it is never left unreported.
-        reportTerminalOutcome(outcomeOfWindDown(UnexpectedRunFailure()))
+        // The run is reported before the error propagates, so it is never left unreported.
+        reportTerminalOutcome(outcomeOfWindDown(reason))
         throw e
       case e: Throwable =>
         logError(s"Exception thrown while stopping the update...", e)
@@ -147,9 +146,7 @@ class TriggeredGraphExecution(
             // A fatal error from the wind-down has reported the run already. Winding down again
             // would find no running flows and clear the flows that failed to stop.
             if (reportedOutcome.isEmpty) {
-              // A fatal error fails the run whatever stop was requested.
-              val stopped = stopRequested && !Utils.isFatalError(e)
-              windDownAndReport(if (stopped) RunCanceled() else UnexpectedRunFailure())
+              windDownAndReport(if (stopRequested) RunCanceled() else UnexpectedRunFailure())
             }
             throw e
         } finally {
@@ -328,10 +325,7 @@ class TriggeredGraphExecution(
       Thread.interrupted()
     }
     if (stopRequested) {
-      // A failure recorded before the stop decides the outcome, as it does when no stop comes.
-      windDownAndReport(
-        TriggeredGraphExecution.chooseRunTerminationReason(failureTracker.iterator)
-          .getOrElse(RunCanceled()))
+      windDownAndReport(RunCanceled())
     } else if (allFlowsDone) {
       reportTerminalOutcome(getRunTerminationReason)
     } else {
