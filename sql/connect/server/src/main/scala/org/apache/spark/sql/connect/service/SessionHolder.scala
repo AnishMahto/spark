@@ -414,6 +414,9 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     // Waits, up to the termination timeout for each run, before the cleanup below tears down what
     // setup needs. A run that has not stopped by then is logged, and the cleanup proceeds.
     awaitPipelineStops(runs)
+    // The cleanup below must not see an interrupt of this thread, which would cut it short. The
+    // interrupt is restored once the cleanup is done.
+    val interrupted = Thread.interrupted()
 
     // Note on the below notes about concurrency:
     // While closing the session can potentially race with operations started on the session, the
@@ -452,6 +455,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     session.cleanupPythonWorkerLogs()
 
     eventManager.postClosed()
+    if (interrupted) Thread.currentThread().interrupt()
   }
 
   /**
@@ -593,19 +597,18 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     executions
   }
 
-  /** Waits for each stop in turn. A stop that fails is logged, and the rest still wait. */
+  /**
+   * Waits for each stop in turn, through interrupts of the caller, so that cleanup does not start
+   * while a run is still stopping. A stop that fails is logged, and the rest still wait.
+   */
   private def awaitPipelineStops(executions: Seq[PipelineExecution]): Unit = {
-    var interrupted = false
     executions.foreach { execution =>
       try {
-        execution.stopPipeline()
+        execution.stopPipelineUninterruptibly()
       } catch {
-        case e if NonFatal(e) || e.isInstanceOf[InterruptedException] =>
-          interrupted ||= e.isInstanceOf[InterruptedException]
-          logWarning("Failed to stop a pipeline execution.", e)
+        case NonFatal(e) => logWarning("Failed to stop a pipeline execution.", e)
       }
     }
-    if (interrupted) Thread.currentThread().interrupt()
   }
 
   /** Stops all pipeline executions and clears the pipeline execution cache. */

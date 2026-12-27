@@ -899,36 +899,101 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     assertPlanCache(sessionHolder, Some(expected))
   }
 
+  def table(name: String): TableIdentifier =
+    TableIdentifier(name, Some("default"), Some("spark_catalog"))
+  def batchGraph(name: String, plan: () => LogicalPlan): DataflowGraph = {
+    val flow = UntypedFlow(
+      identifier = table(name),
+      destinationIdentifier = table(name),
+      func = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ => plan() },
+      queryContext = QueryContext(Some("spark_catalog"), Some("default")),
+      sqlConf = Map.empty,
+      once = false,
+      origin = QueryOrigin())
+    val destination = Table(
+      identifier = table(name),
+      specifiedSchema = None,
+      partitionCols = None,
+      clusterCols = None,
+      normalizedPath = None,
+      properties = Map.empty,
+      comment = None,
+      origin = QueryOrigin(),
+      isStreamingTable = false,
+      format = None)
+    new DataflowGraph(Seq(flow), Seq(destination), Seq(), Seq())
+  }
+
+  def runInThread(body: => Unit): (Thread, AtomicReference[Throwable]) = {
+    val error = new AtomicReference[Throwable]()
+    val thread = new Thread(() => {
+      try body
+      catch { case e: Throwable => error.set(e) }
+    })
+    thread.start()
+    (thread, error)
+  }
+  test("an interrupted session close still waits for a run in setup") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    val storageRoot = "file://" + Files.createTempDirectory("session-close-storage").toFile.getPath
+
+    // The run is held in setup, while its flow is being planned, before it changes anything.
+    val setupHeld = new CountDownLatch(1)
+    val releaseSetup = new CountDownLatch(1)
+    val setupGraph = batchGraph("setup_table", () => {
+      setupHeld.countDown()
+      releaseSetup.await(60, TimeUnit.SECONDS)
+      spark.range(1).logicalPlan
+    })
+    val setupEvents = mutable.ArrayBuffer[PipelineEvent]()
+    val setupReported = new CountDownLatch(1)
+    val setupContext = new PipelineUpdateContextImpl(
+      setupGraph,
+      (e: PipelineEvent) => setupEvents.synchronized {
+        setupEvents += e
+        if (e.details == RunProgress(RunState.CANCELED)) setupReported.countDown()
+      },
+      storageRoot = storageRoot)
+    sessionHolder.cachePipelineExecution("setup_graph", setupContext)
+    val (setupRunner, setupError) = runInThread(setupContext.pipelineExecution.runPipeline())
+    try {
+      assert(setupHeld.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
+
+      // The close is interrupted, which must not end its wait for the run in setup early.
+      val closedAfterSetupReported = new AtomicBoolean(false)
+      val interruptRestored = new AtomicBoolean(false)
+      val (closer, closeError) = runInThread {
+        Thread.currentThread().interrupt()
+        sessionHolder.close()
+        closedAfterSetupReported.set(setupReported.getCount == 0)
+        interruptRestored.set(Thread.currentThread().isInterrupted)
+      }
+      closer.join(2000)
+      assert(closer.isAlive, "Closing the session returned while the run in setup was held.")
+
+      releaseSetup.countDown()
+      closer.join(60 * 1000)
+      setupRunner.join(60 * 1000)
+      assert(!closer.isAlive, "Closing the session did not return.")
+      assert(closedAfterSetupReported.get(), "Closing returned before the run in setup reported.")
+      assert(interruptRestored.get(), "Closing the session did not restore the interrupt.")
+      assert(closeError.get() == null, s"Closing the session failed: ${closeError.get()}")
+      assert(setupError.get() == null, s"The run in setup failed: ${setupError.get()}")
+      val setupStates =
+        setupEvents.toSeq.map(_.details).collect { case RunProgress(state) => state }
+      assert(setupStates == Seq(RunState.CANCELED), s"Setup: $setupEvents")
+    } finally {
+      releaseSetup.countDown()
+      setupRunner.join(60 * 1000)
+    }
+  }
+
   test("closing a session waits for a run in setup and cancels a running run, each once") {
     PipelineRunHolds.reset()
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     sessionHolder.initializeSession()
     val storageRoot = "file://" + Files.createTempDirectory("session-close-storage").toFile.getPath
-
-    def table(name: String): TableIdentifier =
-      TableIdentifier(name, Some("default"), Some("spark_catalog"))
-    def batchGraph(name: String, plan: () => LogicalPlan): DataflowGraph = {
-      val flow = UntypedFlow(
-        identifier = table(name),
-        destinationIdentifier = table(name),
-        func = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ => plan() },
-        queryContext = QueryContext(Some("spark_catalog"), Some("default")),
-        sqlConf = Map.empty,
-        once = false,
-        origin = QueryOrigin())
-      val destination = Table(
-        identifier = table(name),
-        specifiedSchema = None,
-        partitionCols = None,
-        clusterCols = None,
-        normalizedPath = None,
-        properties = Map.empty,
-        comment = None,
-        origin = QueryOrigin(),
-        isStreamingTable = false,
-        format = None)
-      new DataflowGraph(Seq(flow), Seq(destination), Seq(), Seq())
-    }
 
     // The first run is held in setup, while its flow is being planned, before it changes anything.
     val setupHeld = new CountDownLatch(1)
@@ -964,15 +1029,6 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     sessionHolder.cachePipelineExecution("setup_graph", setupContext)
     sessionHolder.cachePipelineExecution("running_graph", runningContext)
 
-    def runInThread(body: => Unit): (Thread, AtomicReference[Throwable]) = {
-      val error = new AtomicReference[Throwable]()
-      val thread = new Thread(() => {
-        try body
-        catch { case e: Throwable => error.set(e) }
-      })
-      thread.start()
-      (thread, error)
-    }
     val (setupRunner, setupError) = runInThread(setupContext.pipelineExecution.runPipeline())
     val (runningRunner, runningError) =
       runInThread(runningContext.pipelineExecution.runPipeline())
