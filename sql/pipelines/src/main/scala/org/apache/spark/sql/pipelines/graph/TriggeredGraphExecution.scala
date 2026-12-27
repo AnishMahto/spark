@@ -219,10 +219,14 @@ class TriggeredGraphExecution(
     val runnableFlows: mutable.LinkedHashSet[TableIdentifier] = new mutable.LinkedHashSet()
 
     while (!stopRequested && !allFlowsDone) {
-      // The scheduling thread records the final event of each flow whose execution has ended.
+      // The scheduling thread records the final event of each flow whose execution has ended. A
+      // stop requested by an event callback leaves the rest to the wind-down, which stops the
+      // running flows before it records them.
       flowsWithState(StreamState.RUNNING).foreach { flowIdentifier =>
         // Nothing to be done for a flow still running; let its stream or write continue.
-        if (flowExecutions(flowIdentifier).isCompleted) recordEnded(flowIdentifier)
+        if (!stopRequested && flowExecutions(flowIdentifier).isCompleted) {
+          recordEnded(flowIdentifier)
+        }
       }
 
       // Log info on if we're leaking Semaphore permits. Synchronize here so we don't double-count
@@ -299,7 +303,7 @@ class TriggeredGraphExecution(
           // retry follows. An interrupt or a fatal error is recorded likewise and fails the run.
           case ex: Throwable =>
             recordFailed(flowIdentifier, ex, failedToStart = true)
-            if (!NonFatal(ex)) throw ex
+            if (!NonFatal(ex) || PipelineExecution.isInterruptType(ex)) throw ex
         }
       }
 

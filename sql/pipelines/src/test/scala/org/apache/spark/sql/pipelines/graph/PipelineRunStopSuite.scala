@@ -16,6 +16,7 @@
  */
 package org.apache.spark.sql.pipelines.graph
 
+import java.io.InterruptedIOException
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.util.concurrent.{CountDownLatch, TimeoutException, TimeUnit}
@@ -1146,6 +1147,109 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     graphExecution.awaitCompletion()
     assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
     val statuses = progressOf(updateContext, "stopped_startup_mv")
+    assert(statuses.count(_ == FlowStatus.FAILED) == 1, s"The flow's events were $statuses.")
+  }
+
+  test("a stop from an ended flow's callback leaves the other ended flows to the wind-down") {
+    resetGate()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView("first_ended_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
+      registerMaterializedView("second_ended_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
+      registerMaterializedView(
+        "held_mv",
+        query = dfFlowFunc(
+          spark.range(3).toDF("value").coalesce(1).filter(blockingUdf(col("value"))))
+      )
+    }
+    @volatile var stoppable: Option[TriggeredGraphExecution] = None
+    @volatile var completions = 0
+    @volatile var heldStoppedAtSecondCompletion = Option.empty[Boolean]
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.COMPLETED)) {
+          completions += 1
+          if (completions == 1) {
+            // Holds the poll until both ended flows have completed, so the poll would record the
+            // second one before the stop if it went on.
+            stoppable.foreach { graph =>
+              val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+              def bothCompleted: Boolean = Seq("first_ended_mv", "second_ended_mv").forall { name =>
+                graph.flowExecutions.get(fullyQualifiedIdentifier(name)).exists(_.isCompleted)
+              }
+              while (!bothCompleted && System.nanoTime() < deadline) Thread.sleep(10)
+              graph.stop()
+            }
+          } else {
+            heldStoppedAtSecondCompletion =
+              Some(progressOf(this, "held_mv").contains(FlowStatus.STOPPED))
+          }
+        }
+      }
+    }
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason)
+    stoppable = Some(graphExecution)
+    graphExecution.start()
+    graphExecution.awaitCompletion()
+    assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+    assert(
+      heldStoppedAtSecondCompletion.contains(true),
+      "The running flow had not reported STOPPED when the second ended flow completed.")
+    for (name <- Seq("first_ended_mv", "second_ended_mv")) {
+      val statuses = progressOf(updateContext, name)
+      assert(statuses.count(_ == FlowStatus.COMPLETED) == 1, s"$name's events were $statuses.")
+    }
+  }
+
+  /**
+   * Runs a pipeline whose only flow's startup throws `interrupt` on the scheduling thread. Returns
+   * the run's terminal reasons and the flow's statuses.
+   */
+  private def runWithStartupInterrupt(
+      interrupt: Throwable): (Seq[RunTerminationReason], Seq[FlowStatus]) = {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "interrupted_startup_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value")))
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.STARTING)) throw interrupt
+      }
+    }
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason)
+    graphExecution.start()
+    graphExecution.awaitCompletion()
+    (terminalReasons, progressOf(updateContext, "interrupted_startup_mv"))
+  }
+
+  test("a closed-by-interrupt I/O error in a flow's startup ends the run without retrying it") {
+    val (reasons, statuses) = runWithStartupInterrupt(new ClosedByInterruptException())
+    assert(reasons == Seq(UnexpectedRunFailure()), s"The run reported $reasons.")
+    assert(statuses.count(_ == FlowStatus.STARTING) == 1, s"The flow's events were $statuses.")
+    assert(statuses.count(_ == FlowStatus.FAILED) == 1, s"The flow's events were $statuses.")
+  }
+
+  test("an interrupted I/O error in a flow's startup ends the run without retrying it") {
+    val interrupt = new InterruptedIOException("The startup was interrupted.")
+    val (reasons, statuses) = runWithStartupInterrupt(interrupt)
+    assert(reasons == Seq(UnexpectedRunFailure()), s"The run reported $reasons.")
+    assert(statuses.count(_ == FlowStatus.STARTING) == 1, s"The flow's events were $statuses.")
     assert(statuses.count(_ == FlowStatus.FAILED) == 1, s"The flow's events were $statuses.")
   }
 
