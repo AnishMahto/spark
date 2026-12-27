@@ -116,7 +116,8 @@ class TriggeredGraphExecution(
       case e: RunTerminationException => e.reason
       case NonFatal(e) =>
         logError(s"Exception thrown while stopping the update...", e)
-        UnexpectedRunFailure()
+        // As on the thread's own failure path, a stop that was requested keeps the run canceled.
+        if (stopRequested) RunCanceled() else UnexpectedRunFailure()
     }
     reportTerminalOutcome(outcome)
   }
@@ -206,18 +207,10 @@ class TriggeredGraphExecution(
     val runnableFlows: mutable.LinkedHashSet[TableIdentifier] = new mutable.LinkedHashSet()
 
     while (!stopRequested && !allFlowsDone) {
-      // Since queries are managed by FlowExecutions, so update state based on [[FlowExecution]]s.
+      // The scheduling thread records the final event of each flow whose execution has ended.
       flowsWithState(StreamState.RUNNING).foreach { flowIdentifier =>
-        flowExecutions(flowIdentifier) match {
-          case f if !f.isCompleted => // Nothing to be done; let this stream continue.
-          // A streaming flow's final event is claimed here, so a stop that claimed it first wins.
-          case f if f.isStreaming && !f.claimFinalEvent() => recordStoppedFlow(flowIdentifier)
-          case f if f.isCompleted && f.exception.isEmpty =>
-            recordSuccess(flowIdentifier)
-          case f =>
-            recordFailed(flowIdentifier = flowIdentifier, e = f.exception.get)
-            if (f.isStreaming) finalEventHanded(f)
-        }
+        // Nothing to be done for a flow still running; let its stream or write continue.
+        if (flowExecutions(flowIdentifier).isCompleted) recordEnded(flowIdentifier)
       }
 
       // Log info on if we're leaking Semaphore permits. Synchronize here so we don't double-count
@@ -290,7 +283,11 @@ class TriggeredGraphExecution(
             }
           }
         } catch {
-          case NonFatal(ex) => recordFailed(flowIdentifier, ex)
+          // A failure to start is the flow's failure, recorded here once. An interrupt or a fatal
+          // error is recorded the same way, and then fails the run, as it did before.
+          case ex: Throwable =>
+            recordFailed(flowIdentifier, ex)
+            if (!NonFatal(ex)) throw ex
         }
       }
 
@@ -316,30 +313,30 @@ class TriggeredGraphExecution(
     }
   }
 
+  /**
+   * Records the final event of a flow attempt whose execution has ended. Only the scheduling thread
+   * records a final event, so a stop that comes later finds the attempt decided.
+   */
+  private def recordEnded(flowIdentifier: TableIdentifier): Unit = {
+    val execution = flowExecutions(flowIdentifier)
+    execution.markFinalEventDecided()
+    execution.exception match {
+      case None => recordSuccess(flowIdentifier)
+      case Some(e) => recordFailed(flowIdentifier = flowIdentifier, e = e)
+    }
+  }
+
   /** Record the specified flow as successful. */
   private def recordSuccess(flowIdentifier: TableIdentifier): Unit = {
     concurrencyLimit.synchronized {
       concurrencyLimit.release()
       pipelineState.put(flowIdentifier, StreamState.SUCCESSFUL)
     }
-    // A batch flow's completion is recorded by its execution.
-    val flow = graphForExecution.resolvedFlow(flowIdentifier)
-    if (flow.df.isStreaming) {
-      env.flowProgressEventLogger.recordCompletion(flow)
-      finalEventHanded(flowExecutions(flowIdentifier))
-    }
+    env.flowProgressEventLogger.recordCompletion(graphForExecution.resolvedFlow(flowIdentifier))
     logInfo(
       log"Flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)} has COMPLETED " +
       log"in TriggeredFlowExecution."
     )
-  }
-
-  /** Releases the permit of a streaming flow that a stop claimed first; the stop records it. */
-  private def recordStoppedFlow(flowIdentifier: TableIdentifier): Unit = {
-    concurrencyLimit.synchronized {
-      concurrencyLimit.release()
-      pipelineState.put(flowIdentifier, StreamState.CANCELED)
-    }
   }
 
   /**
@@ -374,7 +371,6 @@ class TriggeredGraphExecution(
       )
     )
     if (graphForExecution.resolvedFlow(flow.identifier).df.isStreaming) {
-      // Batch query failure log comes from the batch execution thread.
       PipelinesErrors.checkStreamingErrorsAndRetry(
         ex = e,
         env = env,
@@ -390,6 +386,12 @@ class TriggeredGraphExecution(
             logAsWarn = true
           )
         }
+      )
+    } else {
+      env.flowProgressEventLogger.recordFailed(
+        flow = flow,
+        exception = e,
+        logAsWarn = !failureTracker(flowIdentifier).nonRetryable
       )
     }
 
@@ -447,20 +449,22 @@ class TriggeredGraphExecution(
   /** Stops the running flows and skips the queued ones. Runs on the control thread. */
   private def stopInternal(): Unit = {
     super.stop()
+    // A flow whose execution has ended records its own result, as the poll does. Each flow still
+    // running is stopped, and is recorded as STOPPED whatever its write does after the stop.
+    val (ended, running) =
+      flowsWithState(StreamState.RUNNING).partition(flowExecutions(_).isCompleted)
+    ended.foreach(recordEnded)
     // 16 is the default of maxConcurrentFlows, so that by default all flows are stopped at once.
     val stopPool = ThreadUtils.newDaemonCachedThreadPool("stop-flow", 16)
     flowsFailedToStop = try {
-      flowsWithState(StreamState.RUNNING).toSeq.map { flowName =>
+      running.toSeq.map { flowName =>
         stopPool.submit(new Callable[Option[TableIdentifier]] {
           override def call(): Option[TableIdentifier] = {
             flowExecutions.get(flowName).flatMap { f =>
               try {
-                // The stop claims the flow's final event before it stops the flow, so a flow it
-                // stops never reports COMPLETED. A flow that has already ended is left alone.
-                if (!f.isCompleted && f.claimFinalEvent()) {
-                  pipelineState.put(flowName, StreamState.CANCELED)
-                  stopFlow(f)
-                }
+                f.markFinalEventDecided()
+                pipelineState.put(flowName, StreamState.CANCELED)
+                stopFlow(f)
                 None
               } catch {
                 case e if NonFatal(e) || e.isInstanceOf[InterruptedException] => Some(f.identifier)
@@ -472,7 +476,9 @@ class TriggeredGraphExecution(
     } finally {
       stopPool.shutdown()
     }
-    (flowsWithState(StreamState.QUEUED) ++ flowsQueuedForRetry()).foreach { flowIdentifier =>
+    // A flow waiting to retry keeps its last FAILED event. Its retry never started, and the run's
+    // CANCELED says so.
+    flowsWithState(StreamState.QUEUED).foreach { flowIdentifier =>
       pipelineState.put(flowIdentifier, StreamState.SKIPPED)
       try {
         env.flowProgressEventLogger.recordSkippedOnStop(

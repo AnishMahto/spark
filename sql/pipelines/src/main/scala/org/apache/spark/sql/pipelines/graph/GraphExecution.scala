@@ -16,11 +16,7 @@
  */
 
 package org.apache.spark.sql.pipelines.graph
-import java.util.concurrent.{ConcurrentHashMap, TimeUnit}
 
-import scala.concurrent.ExecutionContext
-import scala.jdk.CollectionConverters._
-import scala.util.{Failure, Success}
 import scala.util.control.NonFatal
 
 import org.apache.spark.internal.{Logging, LogKeys}
@@ -37,24 +33,10 @@ abstract class GraphExecution(
   /** The `Trigger` configuration for a streaming flow. */
   def streamTrigger(flow: Flow): Trigger
 
-  /** Maps flow identifier to count of consecutive failures. Used to manage flow retries */
-  private val flowToNumConsecutiveFailure = new ConcurrentHashMap[TableIdentifier, Int].asScala
-
-  /** Maps flow identifier to count of successful runs. Used to populate batch id. */
-  private val flowToNumSuccess = new ConcurrentHashMap[TableIdentifier, Long].asScala
-
   /**
    * `FlowExecution`s currently being executed and tracked by the graph execution.
    */
   val flowExecutions = new collection.concurrent.TrieMap[TableIdentifier, FlowExecution]
-
-  /** Increments flow execution retry count for `flow`. */
-  private def incrementFlowToNumConsecutiveFailure(flowIdentifier: TableIdentifier): Unit = {
-    flowToNumConsecutiveFailure.updateWith(flowIdentifier) {
-      case Some(count) => Some(count + 1)
-      case None => Some(1)
-    }
-  }
 
   /**
    * Planner use to convert each logical dataflow (i.e., `Flow`) defined in the
@@ -71,7 +53,7 @@ abstract class GraphExecution(
   private val streamListener = new StreamListener(
     env,
     graphForExecution,
-    flowIdentifier => flowExecutions.get(flowIdentifier).exists(_.hasClaimedFinalEvent))
+    flowIdentifier => flowExecutions.get(flowIdentifier).exists(_.hasFinalEventDecided))
 
   /**
    * Plans the logical `ResolvedFlow` into a `FlowExecution` and then starts executing it.
@@ -89,50 +71,14 @@ abstract class GraphExecution(
       env.flowProgressEventLogger.recordStart(flowExecution)
 
       flowExecution.executeAsync()
-      expectFinalEvent()
       flowExecutions.put(flow.identifier, flowExecution)
-      implicit val ec: ExecutionContext = flowExecution.executionContext
-
-      // Note: The asynchronous handling here means that completed events might be recorded after
-      // initializing events for the next retry of this flow.
-      flowExecution.getFuture.onComplete {
-        case Failure(ex) if !flowExecution.isStreaming =>
-          incrementFlowToNumConsecutiveFailure(flow.identifier)
-          env.flowProgressEventLogger.recordFailed(
-            flow = flow,
-            exception = ex,
-            // Log as warn if flow has retries left
-            logAsWarn = {
-              flowToNumConsecutiveFailure(flow.identifier) <
-              1 + maxRetryAttemptsForFlow(flow.identifier)
-            }
-          )
-          finalEventHanded(flowExecution)
-        case Success(ExecutionResult.STOPPED) =>
-        // [[GraphExecution.stopFlow]] records the STOPPED event, so this result needs no event.
-        case Success(ExecutionResult.FINISHED) if !flowExecution.isStreaming =>
-          // Reset consecutive failure count on success
-          flowToNumConsecutiveFailure.put(flow.identifier, 0)
-          flowToNumSuccess.put(
-            flow.identifier,
-            flowToNumSuccess.getOrElse(flow.identifier, 0L) + 1L
-          )
-          env.flowProgressEventLogger.recordCompletion(flow)
-          finalEventHanded(flowExecution)
-        case _ => // Handled by StreamListener
-      }
       Option(flowExecution)
     } catch {
-      // This is if the flow fails to even start.
+      // The scheduling thread records the failure of a flow that fails to start, once.
       case ex: Throwable =>
         logError(
           log"Unhandled exception while starting flow:${MDC(LogKeys.FLOW_NAME, flow.displayName)}",
           ex
-        )
-        env.flowProgressEventLogger.recordFailed(
-          flow = flow,
-          exception = ex,
-          logAsWarn = false
         )
         throw ex
     }
@@ -155,50 +101,8 @@ abstract class GraphExecution(
     env.spark.streams.removeListener(streamListener)
   }
 
-  /** Started attempts whose final event has not been handed to the event callback yet. */
-  private var pendingFinalEvents = 0
-  private val pendingFinalEventsLock = new Object
-
-  /** Counts a started attempt whose final event is still to be handed over. */
-  private def expectFinalEvent(): Unit = pendingFinalEventsLock.synchronized {
-    pendingFinalEvents += 1
-  }
-
-  /** Records that an attempt's final event has been handed to the event callback. */
-  private[graph] def finalEventHanded(pf: FlowExecution): Unit = {
-    if (pf.markFinalEventHanded()) {
-      pendingFinalEventsLock.synchronized {
-        pendingFinalEvents -= 1
-        pendingFinalEventsLock.notifyAll()
-      }
-    }
-  }
-
   /**
-   * Waits up to `timeoutMs` for the final events of started attempts to be handed to the event
-   * callback. Not a guarantee: an event may still be delivered after the wait.
-   */
-  private[graph] def awaitFinalEvents(timeoutMs: Long): Unit = {
-    val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-    try {
-      pendingFinalEventsLock.synchronized {
-        while (pendingFinalEvents > 0 && System.nanoTime() < deadlineNanos) {
-          val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime())
-          pendingFinalEventsLock.wait(math.max(remainingMs, 1L))
-        }
-      }
-    } catch {
-      // The caller's interrupt ends the wait, and its flag is kept for the caller.
-      case _: InterruptedException => Thread.currentThread().interrupt()
-    }
-    val pending = pendingFinalEventsLock.synchronized(pendingFinalEvents)
-    if (pending > 0) {
-      logWarning(s"$pending flow final event(s) were not handed over within $timeoutMs ms.")
-    }
-  }
-
-  /**
-   * Stops a `FlowExecution` whose final event the caller has claimed, and records its STOPPED
+   * Stops a `FlowExecution` that the scheduling thread has decided to stop, and records its STOPPED
    * event. A failing STOPPED callback is logged, not a failed stop.
    */
   def stopFlow(pf: FlowExecution): Unit = {
@@ -216,7 +120,6 @@ abstract class GraphExecution(
           logAsWarn = false,
           messageOpt = Option(s"Flow '${pf.displayName}' has failed to stop.")
         )
-        finalEventHanded(pf)
         throw e
     }
     try {
@@ -228,7 +131,6 @@ abstract class GraphExecution(
         logWarning(
           log"Failed to record that ${MDC(LogKeys.FLOW_NAME, pf.identifier)} was stopped", e)
     }
-    finalEventHanded(pf)
     logInfo(log"Stopped ${MDC(LogKeys.FLOW_NAME, pf.identifier)}")
   }
 

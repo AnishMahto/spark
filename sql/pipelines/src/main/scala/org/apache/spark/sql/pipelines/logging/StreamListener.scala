@@ -30,7 +30,7 @@ import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryListener}
 class StreamListener(
     env: PipelineUpdateContext,
     graphForExecution: DataflowGraph,
-    hasClaimedFinalEvent: TableIdentifier => Boolean
+    finalEventDecided: TableIdentifier => Boolean
 ) extends StreamingQueryListener
     with Logging {
 
@@ -42,8 +42,8 @@ class StreamListener(
     val stream = spark.streams.get(event.id)
     queries.put(event.runId, stream)
     val flow = getFlowFromStreamName(stream.name)
-    // A flow whose final event is claimed has ended, so it reports no later progress.
-    if (!hasClaimedFinalEvent(flow.identifier)) env.flowProgressEventLogger.recordRunning(flow)
+    // A flow whose final event is decided has ended, so it reports no later progress.
+    if (!finalEventDecided(flow.identifier)) env.flowProgressEventLogger.recordRunning(flow)
   }
 
   override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent): Unit = {}

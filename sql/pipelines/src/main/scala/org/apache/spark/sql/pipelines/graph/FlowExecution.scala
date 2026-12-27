@@ -153,16 +153,10 @@ trait FlowExecution {
     _future = try {
       Option(
         executeInternal().transform { attempt =>
-          if (isStreaming) {
-            // The scheduler claims a streaming flow's final event, so this result is a status only.
-            if (stopped.get()) Success(ExecutionResult.STOPPED)
-            else attempt.map(_ => ExecutionResult.FINISHED)
-          } else if (claimFinalEvent()) {
-            attempt.map(_ => ExecutionResult.FINISHED)
-          } else {
-            // A stop claimed the final event first, so the write ends as stopped.
-            Success(ExecutionResult.STOPPED)
-          }
+          // The scheduling thread records the final event, so this result is only a status. A flow
+          // that was stopped ends as STOPPED, whatever its write did after the stop.
+          if (stopped.get()) Success(ExecutionResult.STOPPED)
+          else attempt.map(_ => ExecutionResult.FINISHED)
         }
       )
     } catch {
@@ -178,21 +172,14 @@ trait FlowExecution {
   /** Whether this `FlowExecution` has been stopped. Set by `FlowExecution.stop()`. */
   protected val stopped: AtomicBoolean = new AtomicBoolean(false)
 
-  /** Set by the first claim of this attempt's final event: a stop, or the flow's own end. */
-  private val finalEventClaimed = new AtomicBoolean(false)
+  /** Set by the scheduling thread once it has decided this attempt's final event. */
+  @volatile private var finalEventDecided = false
 
-  /**
-   * Claims the final event of this attempt. The first claim wins, and its claimant sends the event.
-   */
-  private[graph] def claimFinalEvent(): Boolean = finalEventClaimed.compareAndSet(false, true)
+  /** Decides this attempt's final event, before the scheduling thread records it. */
+  private[graph] def markFinalEventDecided(): Unit = finalEventDecided = true
 
-  /** Whether the final event of this attempt has been claimed. */
-  private[graph] def hasClaimedFinalEvent: Boolean = finalEventClaimed.get
-
-  private val finalEventHanded = new AtomicBoolean(false)
-
-  /** Marks this attempt's final event as handed to the event callback, once. */
-  private[graph] def markFinalEventHanded(): Boolean = finalEventHanded.compareAndSet(false, true)
+  /** Whether the final event of this attempt has been decided. */
+  private[graph] def hasFinalEventDecided: Boolean = finalEventDecided
 }
 
 object FlowExecution {
@@ -316,8 +303,7 @@ class BatchTableWrite(
 
   def executeInternal(): Future[Unit] = {
     SparkSessionUtils.withSqlConf(spark, sqlConf.toList: _*) {
-      // A flow whose final event is claimed has ended, so it reports no later progress.
-      if (!hasClaimedFinalEvent) updateContext.flowProgressEventLogger.recordRunning(flow = flow)
+      updateContext.flowProgressEventLogger.recordRunning(flow = flow)
       val data = graph.reanalyzeFlow(flow, sessionCaseSensitive).df
       val future = Future {
         // Job tags are per thread, and this thread runs other flows later.
