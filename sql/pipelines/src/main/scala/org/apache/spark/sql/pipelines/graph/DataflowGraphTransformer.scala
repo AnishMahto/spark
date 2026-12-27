@@ -30,7 +30,7 @@ import java.util.concurrent.{
 import scala.jdk.CollectionConverters._
 import scala.util.control.NoStackTrace
 
-import org.apache.spark.internal.{LogKeys, Logging}
+import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.util.ThreadUtils
 
@@ -172,8 +172,10 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable with 
         reap(finished)
         finished = completionService.poll()
       }
-      // We only schedule [[batchSize]] number of flows in parallel.
-      if (outstanding < batchSize && toBeResolvedFlows.peekFirst() != null) {
+      // We only schedule [[batchSize]] number of flows in parallel. An interrupt raised while
+      // reaping above must not submit a flow; the next pass's check awaits the tasks in flight.
+      val interrupted = Thread.currentThread().isInterrupted
+      if (!interrupted && outstanding < batchSize && toBeResolvedFlows.peekFirst() != null) {
         val flow = toBeResolvedFlows.pollFirst()
         outstanding += 1
         completionService.submit(
