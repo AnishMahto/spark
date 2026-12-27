@@ -20,7 +20,7 @@ package org.apache.spark.sql.connect.service
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.util.concurrent.{CountDownLatch, TimeoutException, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -857,8 +857,9 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     assert(requested.sorted == Seq("first_graph", "second_graph"), s"Requested: $requested")
     assert(stopped.sorted == Seq("first_graph", "second_graph"), s"Stopped: $stopped")
     assert(requestedAtWaits == Seq(2, 2), s"Stops requested before each wait: $requestedAtWaits")
-    assert(sessionHolder.getPipelineExecution("first_graph").isEmpty)
-    assert(sessionHolder.getPipelineExecution("second_graph").isEmpty)
+    // A run whose stop failed has not ended, so it stays cached for a later stop to wait for.
+    assert(sessionHolder.getPipelineExecution("first_graph").nonEmpty)
+    assert(sessionHolder.getPipelineExecution("second_graph").nonEmpty)
     // The cleanup that follows the pipeline stops ran too.
     assert(sessionHolder.dataflowGraphRegistry.getDataflowGraph(graphId).isEmpty)
   }
@@ -1112,8 +1113,9 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
 
     assert(requested.sorted == Seq("first_graph", "second_graph"), s"Requested: $requested")
     assert(requestedAtWaits == Seq(2, 2), s"Stops requested before each wait: $requestedAtWaits")
-    assert(sessionHolder.getPipelineExecution("first_graph").isEmpty)
-    assert(sessionHolder.getPipelineExecution("second_graph").isEmpty)
+    // A run whose stop failed has not ended, so it stays cached for a later stop to wait for.
+    assert(sessionHolder.getPipelineExecution("first_graph").nonEmpty)
+    assert(sessionHolder.getPipelineExecution("second_graph").nonEmpty)
   }
 
   test("A session close waits for a removal that is stopping the same run") {
@@ -1128,6 +1130,7 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
         override def executionStarted: Boolean = true
         override def requestStop(): Unit = ()
+        override def hasEnded: Boolean = true
         override def stopPipeline(): Unit = {
           stopEntered.countDown()
           assert(stopReleased.await(60, TimeUnit.SECONDS), "The stop was never released.")
@@ -1171,6 +1174,7 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
         override def executionStarted: Boolean = true
         override def requestStop(): Unit = ()
+        override def hasEnded: Boolean = true
         override def stopPipeline(): Unit = {
           stopEntered.countDown()
           bothEntered.countDown()
@@ -1207,6 +1211,65 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     assert(
       sessionHolder.getPipelineExecution("held_graph").isEmpty,
       "The run stayed cached after its stop was waited for.")
+  }
+
+  test("A run whose stop timed out stays cached until a later stop ends it") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    val stopCalls = new AtomicInteger(0)
+    val pipelineUpdateContext = new PipelineUpdateContextImpl(
+      new DataflowGraph(Seq(), Seq(), Seq(), Seq()),
+      (_: PipelineEvent) => None,
+      storageRoot = "file:///test_storage_root") {
+      override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
+        override def executionStarted: Boolean = true
+        override def requestStop(): Unit = ()
+        // The run has ended only once a stop has completed, which the second stop does.
+        override def hasEnded: Boolean = stopCalls.get() > 1
+        override def stopPipeline(): Unit = {
+          if (stopCalls.incrementAndGet() == 1) throw new TimeoutException("The stop timed out.")
+        }
+      }
+    }
+    sessionHolder.cachePipelineExecution("timed_out_graph", pipelineUpdateContext)
+
+    sessionHolder.removeAllPipelineExecutions()
+    assert(
+      sessionHolder.getPipelineExecution("timed_out_graph").nonEmpty,
+      "A run whose stop timed out left the cache before it ended.")
+
+    sessionHolder.removeAllPipelineExecutions()
+    assert(
+      sessionHolder.getPipelineExecution("timed_out_graph").isEmpty,
+      "A run that has ended stayed cached after a later stop.")
+  }
+
+  test("A removal from a run's own callback leaves the run cached until it ends") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    val storageRoot =
+      "file://" + Files.createTempDirectory("callback-removal-storage").toFile.getPath
+    val graphId = "callback_graph"
+    val completionSeen = new AtomicBoolean(false)
+    val context = new PipelineUpdateContextImpl(
+      batchGraph("callback_table", () => spark.range(1).logicalPlan),
+      (e: PipelineEvent) => {
+        if (e.details == RunProgress(RunState.COMPLETED) && !completionSeen.getAndSet(true)) {
+          // The run has not ended while its own callback runs, so the removal keeps it cached.
+          sessionHolder.removeAllPipelineExecutions()
+        }
+      },
+      storageRoot = storageRoot)
+    sessionHolder.cachePipelineExecution(graphId, context)
+
+    context.pipelineExecution.runPipeline()
+
+    assert(completionSeen.get(), "The run never reported its completion.")
+    assert(
+      sessionHolder.getPipelineExecution(graphId).nonEmpty,
+      "A removal from the run's own callback removed the run before it ended.")
+    sessionHolder.removeAllPipelineExecutions()
+    assert(sessionHolder.getPipelineExecution(graphId).isEmpty, "The ended run stayed cached.")
   }
 }
 

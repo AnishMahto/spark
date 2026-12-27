@@ -109,6 +109,15 @@ class TriggeredGraphExecution(
     }
   }
 
+  /**
+   * The outcome of a run that failed or was stopped, from the `reason` decided when that was
+   * observed. A stop that arrives during the wind-down does not change it, as on the success path.
+   * A flow that failed to stop still makes the run FAILED, since its work may still be running.
+   */
+  private def outcomeOfWindDown(reason: RunTerminationReason): RunTerminationReason = {
+    if (flowsFailedToStop.nonEmpty) FailureStoppingFlow(flowsFailedToStop) else reason
+  }
+
   private def windDownAndReport(reason: RunTerminationReason): Unit = {
     val outcome = try {
       stopInternal()
@@ -117,15 +126,11 @@ class TriggeredGraphExecution(
       case e: RunTerminationException => e.reason
       case e: Throwable if Utils.isFatalError(e) =>
         // The run is reported before a fatal error propagates, so it is never left unreported.
-        reportTerminalOutcome(
-          if (flowsFailedToStop.nonEmpty) FailureStoppingFlow(flowsFailedToStop)
-          else if (stopRequested) RunCanceled()
-          else UnexpectedRunFailure())
+        reportTerminalOutcome(outcomeOfWindDown(reason))
         throw e
       case NonFatal(e) =>
         logError(s"Exception thrown while stopping the update...", e)
-        // As on the thread's own failure path, a stop that was requested keeps the run canceled.
-        if (stopRequested) RunCanceled() else UnexpectedRunFailure()
+        outcomeOfWindDown(reason)
     }
     reportTerminalOutcome(outcome)
   }

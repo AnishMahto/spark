@@ -875,7 +875,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     graphExecution.stop()
   }
 
-  test("a stream is not ended while its teardown is held after it left the registry") {
+  test("a stream's attempt does not end while its query's awaitTermination has not returned") {
     val input = newStreamingInput()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(
@@ -893,7 +893,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     try {
       execution.executeAsync()
       // The query fails and leaves the registry, while its awaitTermination is held. The held call
-      // stands in for a teardown that has not finished.
+      // stands in for Spark's teardown, and the attempt waits for it to return, since that is the
+      // completion signal SDP uses.
       eventually(timeout(Span(60, Seconds))) {
         val query = execution.getStreamingQuery
         assert(query.exception.isDefined, "The query did not fail.")
