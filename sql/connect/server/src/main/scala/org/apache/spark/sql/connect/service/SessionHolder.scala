@@ -412,10 +412,11 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     // that no run is left to start its flows while the session is cleaned up.
     val runs = takePipelineExecutionsAndRequestStops()
     // Waits, up to the termination timeout for each run, before the cleanup below tears down what
-    // setup needs. A run that has not stopped by then is logged, and the cleanup proceeds.
+    // setup needs. A run that has not stopped by then is logged, and the cleanup proceeds. An
+    // interrupt of this thread ends the wait, and the interrupt is kept.
     awaitPipelineStops(runs)
     // The cleanup below must not see an interrupt of this thread, which would cut it short. The
-    // interrupt is restored once the cleanup is done.
+    // interrupt is restored once the cleanup is done, so the cleanup carries on in full.
     val interrupted = Thread.interrupted()
 
     try {
@@ -602,14 +603,20 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   }
 
   /**
-   * Waits for each stop in turn, through interrupts of the caller, so that cleanup does not start
-   * while a run is still stopping. A stop that fails is logged, and the rest still wait.
+   * Waits for each stop in turn, so that cleanup does not start while a run is still stopping. A
+   * stop that fails is logged, and the rest still wait. An interrupt of the calling thread ends the
+   * wait for the remaining runs, whose stops are already requested. The interrupt is kept.
    */
   private def awaitPipelineStops(executions: Seq[PipelineExecution]): Unit = {
-    executions.foreach { execution =>
+    val remaining = executions.iterator
+    var interrupted = false
+    while (!interrupted && remaining.hasNext) {
       try {
-        execution.stopPipelineUninterruptibly()
+        remaining.next().stopPipeline()
       } catch {
+        case _: InterruptedException =>
+          Thread.currentThread().interrupt()
+          interrupted = true
         case NonFatal(e) => logWarning("Failed to stop a pipeline execution.", e)
       }
     }

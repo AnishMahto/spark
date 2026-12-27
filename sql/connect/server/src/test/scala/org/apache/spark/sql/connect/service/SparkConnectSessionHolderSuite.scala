@@ -933,7 +933,7 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     thread.start()
     (thread, error)
   }
-  test("an interrupted session close still waits for a run in setup") {
+  test("an interrupted session close returns promptly, and the held run still reports CANCELED") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     sessionHolder.initializeSession()
     val storageRoot = "file://" + Files.createTempDirectory("session-close-storage").toFile.getPath
@@ -960,25 +960,23 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     try {
       assert(setupHeld.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
 
-      // The close is interrupted, which must not end its wait for the run in setup early.
-      val closedAfterSetupReported = new AtomicBoolean(false)
-      val interruptRestored = new AtomicBoolean(false)
+      // The close is interrupted. Its wait for the run in setup ends at once, and the interrupt is
+      // kept. The run has not reported, since it is still held in setup.
+      val interruptKept = new AtomicBoolean(false)
       val (closer, closeError) = runInThread {
         Thread.currentThread().interrupt()
-        sessionHolder.close()
-        closedAfterSetupReported.set(setupReported.getCount == 0)
-        interruptRestored.set(Thread.currentThread().isInterrupted)
+        try sessionHolder.close()
+        finally interruptKept.set(Thread.currentThread().isInterrupted)
       }
-      closer.join(2000)
-      assert(closer.isAlive, "Closing the session returned while the run in setup was held.")
+      closer.join(60 * 1000)
+      assert(!closer.isAlive, "Closing the session did not return after its interrupt.")
+      assert(closeError.get() == null, s"Closing the session failed: ${closeError.get()}")
+      assert(interruptKept.get(), "Closing the session did not keep the interrupt.")
+      assert(setupReported.getCount == 1, "The run in setup reported before it was released.")
 
       releaseSetup.countDown()
-      closer.join(60 * 1000)
       setupRunner.join(60 * 1000)
-      assert(!closer.isAlive, "Closing the session did not return.")
-      assert(closedAfterSetupReported.get(), "Closing returned before the run in setup reported.")
-      assert(interruptRestored.get(), "Closing the session did not restore the interrupt.")
-      assert(closeError.get() == null, s"Closing the session failed: ${closeError.get()}")
+      assert(!setupRunner.isAlive, "The run in setup did not return.")
       assert(setupError.get() == null, s"The run in setup failed: ${setupError.get()}")
       val setupStates =
         setupEvents.toSeq.map(_.details).collect { case RunProgress(state) => state }

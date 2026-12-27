@@ -20,7 +20,7 @@ package org.apache.spark.sql.pipelines.graph
 import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.nio.channels.ClosedByInterruptException
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.CountDownLatch
 
 import scala.util.control.NonFatal
 
@@ -229,28 +229,6 @@ class PipelineExecution(context: PipelineUpdateContext) {
         case Some(g) => g.awaitStopped()
         case None => TriggeredGraphExecution.awaitDone(doneSignal, timeoutMs)
       }
-    }
-  }
-
-  /**
-   * Stops the pipeline execution like [[stopPipeline]], but keeps waiting through interrupts of
-   * the caller, up to the termination timeout from the call. The caller's interrupt is restored
-   * afterward, so the caller still sees it. The outcome is the one an uninterrupted stop reports.
-   */
-  private[sql] def stopPipelineUninterruptibly(): Unit = {
-    val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-    try {
-      stopPipeline()
-    } catch {
-      case _: InterruptedException =>
-        try {
-          lock.synchronized { graphExecution } match {
-            case Some(graph) => graph.awaitStoppedUninterruptibly(deadlineNanos)
-            case None => TriggeredGraphExecution.awaitDoneUninterruptibly(doneSignal, deadlineNanos)
-          }
-        } finally {
-          Thread.currentThread().interrupt()
-        }
     }
   }
 
