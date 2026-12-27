@@ -25,7 +25,6 @@ import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
 import scala.jdk.CollectionConverters._
 import scala.util.Try
-import scala.util.control.NonFatal
 
 import com.google.common.base.Ticker
 import com.google.common.cache.{Cache, CacheBuilder}
@@ -623,7 +622,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
         case _: InterruptedException =>
           Thread.currentThread().interrupt()
           interrupted = true
-        case NonFatal(e) =>
+        case e: Throwable if !Utils.isFatalError(e) =>
           logWarning("Failed to stop a pipeline execution.", e)
       }
       if (!interrupted && context.pipelineExecution.hasEnded) {

@@ -22,8 +22,6 @@ import java.net.SocketTimeoutException
 import java.nio.channels.ClosedByInterruptException
 import java.util.concurrent.CountDownLatch
 
-import scala.util.control.NonFatal
-
 import org.apache.spark.sql.pipelines.common.RunState
 import org.apache.spark.sql.pipelines.graph.PipelineExecution._
 import org.apache.spark.sql.pipelines.logging.{
@@ -33,6 +31,7 @@ import org.apache.spark.sql.pipelines.logging.{
   PipelineEventOrigin,
   RunProgress
 }
+import org.apache.spark.util.Utils
 
 /**
  * Executes a [[DataflowGraph]] by resolving the graph, materializing datasets, and running the
@@ -353,7 +352,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
     }
     if (claimed) {
       try context.eventCallback(event) catch {
-        case e if NonFatal(e) || e.isInstanceOf[InterruptedException] => callbackFailure = Some(e)
+        case e if !Utils.isFatalError(e) => callbackFailure = Some(e)
       }
     }
   }

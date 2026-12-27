@@ -21,9 +21,9 @@ import java.util.UUID
 import java.util.concurrent.{CancellationException, ThreadPoolExecutor, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
-import scala.concurrent.{ExecutionContext, Future}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
-import scala.util.Success
+import scala.util.{Failure, Success}
 import scala.util.control.NonFatal
 
 import org.apache.spark.internal.{Logging, LogKeys}
@@ -195,6 +195,22 @@ object FlowExecution {
   private val threadPool: ThreadPoolExecutor = {
     ThreadUtils.newDaemonCachedThreadPool("FlowExecution")
   }
+
+  /**
+   * Runs `body` in a future that always completes, so that a waiter never waits for a body that has
+   * already exited. Scala's `Future` leaves it incomplete when `body` throws an error that
+   * `NonFatal` rejects, such as a `LinkageError`. Any error becomes the future's failure, which
+   * Scala boxes in an `ExecutionException` when the error is an `Error`.
+   */
+  private[graph] def completingFuture[T](body: => T)(implicit ec: ExecutionContext): Future[T] = {
+    val promise = Promise[T]()
+    ec.execute(() => {
+      promise.complete(
+        try Success(body)
+        catch { case e: Throwable => Failure(e) })
+    })
+    promise.future
+  }
 }
 
 /** A 'FlowExecution' that processes data statefully using Structured Streaming. */
@@ -256,7 +272,7 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
     )
     val streamingQuery = SparkSessionUtils.withSqlConf(spark, sqlConf.toList: _*)(startStream())
     _streamingQuery = Option(streamingQuery)
-    Future(streamingQuery.awaitTermination())
+    FlowExecution.completingFuture(streamingQuery.awaitTermination())
   }
 }
 
@@ -323,7 +339,7 @@ class BatchTableWrite(
     SparkSessionUtils.withSqlConf(spark, sqlConf.toList: _*) {
       updateContext.flowProgressEventLogger.recordRunning(flow = flow)
       val data = graph.reanalyzeFlow(flow, sessionCaseSensitive).df
-      val future = Future {
+      val future = FlowExecution.completingFuture {
         // Job tags are per thread, and this thread runs other flows later.
         spark.sparkContext.addJobTag(jobTag)
         try {

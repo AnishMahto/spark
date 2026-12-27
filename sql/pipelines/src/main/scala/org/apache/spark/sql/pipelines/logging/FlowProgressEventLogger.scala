@@ -171,6 +171,10 @@ class FlowProgressEventLogger(eventCallback: PipelineEvent => Unit) extends Logg
   def recordSkippedOnStop(flow: ResolvedFlow): Unit =
     recordSkippedAsWarning(flow, s"Flow '${flow.displayName}' SKIPPED because the run was stopped.")
 
+  /** Records a SKIPPED event at WARN level for a flow that a failure of the run skipped. */
+  def recordSkippedOnFailure(flow: ResolvedFlow): Unit =
+    recordSkippedAsWarning(flow, s"Flow '${flow.displayName}' SKIPPED because the run failed.")
+
   private def recordSkippedAsWarning(flow: ResolvedFlow, message: String): Unit = synchronized {
     eventCallback(
       ConstructPipelineEvent(

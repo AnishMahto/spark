@@ -33,6 +33,8 @@ import org.mockito.Mockito
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.connector.catalog.{Table, TableCapability, TableProvider}
+import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
@@ -42,6 +44,8 @@ import org.apache.spark.sql.pipelines.logging.{EventLevel, FlowProgress, FlowPro
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryListener, Trigger}
 import org.apache.spark.sql.test.SharedSparkSession
+import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ThreadUtils
 
 object PipelineRunStopSuite {
@@ -2944,12 +2948,117 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("a LinkageError from a batch write's asynchronous body ends the run as FAILED") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "linkage_write_mv",
+        query = dfFlowFunc(spark.range(1).toDF()),
+        format = Option(classOf[LinkageErrorTableProvider].getName))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    @volatile var terminal: Option[RunTerminationReason] = None
+    val reported = new CountDownLatch(1)
+    withSQLConf(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
+      val graph = initializeGraph(updateContext)
+      // Creating the table has succeeded, so only the write's load of the table fails.
+      LinkageErrorTableProvider.failTableLoads = true
+      val graphExecution = new TriggeredGraphExecution(
+        graph,
+        updateContext,
+        onCompletion = reason => {
+          terminal = Some(reason)
+          reported.countDown()
+        })
+      try {
+        graphExecution.start()
+        // The write's future completes with the error, so the run reports without any stop.
+        assert(
+          reported.await(60, TimeUnit.SECONDS),
+          "The run did not report after its write threw.")
+        assert(terminal.exists(_.terminalState == RunState.FAILED), s"The run reported $terminal.")
+      } finally {
+        graphExecution.stop()
+        LinkageErrorTableProvider.failTableLoads = false
+      }
+    }
+  }
+
+  test("a LinkageError from a terminal callback on the graph thread reaches runPipeline's caller") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView("linkage_terminal_mv", query = dfFlowFunc(spark.range(1).toDF()))
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        // A completed run reports from the graph's thread, and the caller must still get the error.
+        if (event.details == RunProgress(RunState.COMPLETED)) {
+          // scalastyle:off throwerror
+          throw new LinkageError("The terminal callback failed.")
+          // scalastyle:on throwerror
+        }
+      }
+    }
+    val thrown = intercept[LinkageError](updateContext.pipelineExecution.runPipeline())
+    assert(thrown.getMessage == "The terminal callback failed.", s"The caller got $thrown.")
+  }
+
+  test("a failure without a stop says that the queued flows were skipped because the run failed") {
+    val failingUdf = udf { (value: Long) =>
+      if (value >= 0) throw new RuntimeException("The flow failed.")
+      value
+    }
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      // Both flows fail, so the test does not depend on which one starts first. One flow runs at a
+      // time, so the first failure leaves the other queued.
+      registerMaterializedView(
+        "a_failing_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").select(failingUdf(col("value")))))
+      registerMaterializedView(
+        "b_failing_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").select(failingUdf(col("value")))))
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        // The callback fails while the scheduling thread records the failure. No stop is requested.
+        if (event.details == FlowProgress(FlowStatus.FAILED)) {
+          throw new RuntimeException("The callback failed.")
+        }
+      }
+    }
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    withSQLConf(
+      SQLConf.PIPELINES_MAX_CONCURRENT_FLOWS.key -> "1",
+      SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
+      val graphExecution = new TriggeredGraphExecution(
+        initializeGraph(updateContext),
+        updateContext,
+        onCompletion = reason => terminalReasons = terminalReasons :+ reason)
+      graphExecution.start()
+      graphExecution.awaitCompletion()
+    }
+    assert(terminalReasons == Seq(UnexpectedRunFailure()), s"The run reported $terminalReasons.")
+    val skipMessages = updateContext.eventBuffer.getEvents
+      .filter(_.details == FlowProgress(FlowStatus.SKIPPED))
+      .map(_.message)
+    assert(
+      skipMessages.size == 1 && skipMessages.head.endsWith("SKIPPED because the run failed."),
+      s"The skip events were $skipMessages.")
+  }
+
   test("an interrupt wrapped in a resolution thread's error ends the run as FAILED") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(
         "wrapped_interrupt",
         query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
-          // A LinkageError is fatal, so the flow's analysis does not capture it as a flow failure.
+          // The resolution task's LinkageError reaches setup, which reports FAILED. The interrupt
+          // it wraps is not the caller's, so the caller keeps its status.
           // scalastyle:off throwerror
           throw new LinkageError(
             "A resolution thread failed.",
@@ -3220,4 +3329,42 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       statuses.count(_ == FlowStatus.FAILED) == 1 && statuses.count(_ == FlowStatus.COMPLETED) == 1,
       s"The flow's events were $statuses.")
   }
+}
+
+/**
+ * A table provider whose entry points all throw a `LinkageError`, so that a write to a table in its
+ * format fails with one.
+ */
+/**
+ * A table provider whose table loads throw a `LinkageError` once `failTableLoads` is set. It
+ * accepts a schema, so that creating the table succeeds before the flag is set.
+ */
+class LinkageErrorTableProvider extends TableProvider {
+  // scalastyle:off throwerror
+  override def inferSchema(options: CaseInsensitiveStringMap): StructType =
+    throw new LinkageError("The table provider cannot infer a schema.")
+
+  override def supportsExternalMetadata(): Boolean = true
+
+  override def getTable(
+      schema: StructType,
+      partitioning: Array[Transform],
+      properties: java.util.Map[String, String]): Table = {
+    if (LinkageErrorTableProvider.failTableLoads) {
+      throw new LinkageError("The table provider cannot open a table.")
+    }
+    new LinkageErrorTable(schema)
+  }
+  // scalastyle:on throwerror
+}
+
+object LinkageErrorTableProvider {
+  @volatile var failTableLoads: Boolean = false
+}
+
+/** A table that reports the schema it was created with. */
+private class LinkageErrorTable(tableSchema: StructType) extends Table {
+  override def name(): String = "linkage_error_table"
+  override def schema(): StructType = tableSchema
+  override def capabilities(): java.util.Set[TableCapability] = java.util.Set.of()
 }

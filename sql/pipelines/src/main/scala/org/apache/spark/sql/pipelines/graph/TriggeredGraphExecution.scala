@@ -30,7 +30,6 @@ import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.util.{Failure, Success, Try}
-import scala.util.control.NonFatal
 
 import com.google.common.util.concurrent.Uninterruptibles
 
@@ -120,7 +119,7 @@ class TriggeredGraphExecution(
 
   private def windDownAndReport(reason: RunTerminationReason): Unit = {
     val outcome = try {
-      stopInternal()
+      stopInternal(reason)
       reason
     } catch {
       case e: RunTerminationException => e.reason
@@ -128,7 +127,7 @@ class TriggeredGraphExecution(
         // The run is reported before a fatal error propagates, so it is never left unreported.
         reportTerminalOutcome(outcomeOfWindDown(reason))
         throw e
-      case NonFatal(e) =>
+      case e: Throwable =>
         logError(s"Exception thrown while stopping the update...", e)
         outcomeOfWindDown(reason)
     }
@@ -308,7 +307,7 @@ class TriggeredGraphExecution(
           // retry follows. An interrupt or a fatal error is recorded likewise and fails the run.
           case ex: Throwable =>
             recordFailed(flowIdentifier, ex, failedToStart = true)
-            if (!NonFatal(ex) || PipelineExecution.isInterruptType(ex)) throw ex
+            if (Utils.isFatalError(ex) || PipelineExecution.isInterruptType(ex)) throw ex
         }
       }
 
@@ -473,8 +472,11 @@ class TriggeredGraphExecution(
       .getOrElse(-1)
   }
 
-  /** Stops the running flows and skips the queued ones. Runs on the control thread. */
-  private def stopInternal(): Unit = {
+  /**
+   * Stops the running flows and skips the queued ones, with the message for the run's `reason`.
+   * Runs on the control thread.
+   */
+  private def stopInternal(reason: RunTerminationReason): Unit = {
     super.stop()
     // Each flow still running is stopped first, and is recorded as STOPPED whatever its write does
     // after the stop. A flow whose execution has ended records its own result after the stops.
@@ -523,8 +525,11 @@ class TriggeredGraphExecution(
     flowsWithState(StreamState.QUEUED).foreach { flowIdentifier =>
       pipelineState.put(flowIdentifier, StreamState.SKIPPED)
       recordDuringStop(flowIdentifier) {
-        env.flowProgressEventLogger.recordSkippedOnStop(
-          graphForExecution.resolvedFlow(flowIdentifier))
+        val flow = graphForExecution.resolvedFlow(flowIdentifier)
+        reason match {
+          case RunCanceled() => env.flowProgressEventLogger.recordSkippedOnStop(flow)
+          case _ => env.flowProgressEventLogger.recordSkippedOnFailure(flow)
+        }
       }
     }
 
