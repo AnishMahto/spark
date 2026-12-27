@@ -158,7 +158,10 @@ class PipelineExecution(context: PipelineUpdateContext) {
   private def resolveGraph(): DataflowGraph = {
     try {
       val sessionCaseSensitive = context.spark.sessionState.conf.caseSensitiveAnalysis
-      context.unresolvedGraph.resolve(sessionCaseSensitive).validate(sessionCaseSensitive)
+      val interruptTimeoutMs = context.spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
+      context.unresolvedGraph
+        .resolve(sessionCaseSensitive, interruptTimeoutMs)
+        .validate(sessionCaseSensitive)
     } catch {
       case e: UnresolvedPipelineException =>
         handleInvalidPipeline(e)
@@ -327,6 +330,10 @@ class PipelineExecution(context: PipelineUpdateContext) {
       // restored after the body, and the next stage's stop check honors it.
       val deferred = !check && Thread.interrupted()
       try Some(body) catch {
+        case e: RunTerminationException =>
+          // A step that could not finish in time ends the run with the reason it names.
+          endRun(e.reason)
+          None
         case e: Throwable if interruptedBy(e) =>
           // The interrupt stays with the caller, as it did before the run started.
           Thread.currentThread().interrupt()
@@ -348,8 +355,11 @@ class PipelineExecution(context: PipelineUpdateContext) {
     Thread.currentThread().isInterrupted || isInterruptType(e)
 
   /** Ends the run as CANCELED on this thread, and raises any failure of its callback. */
-  private def cancel(): Unit = {
-    finishRun(constructTerminationEvent(RunCanceled()))
+  private def cancel(): Unit = endRun(RunCanceled())
+
+  /** Ends the run with the given reason on this thread, and raises any failure of its callback. */
+  private def endRun(reason: RunTerminationReason): Unit = {
+    finishRun(constructTerminationEvent(reason))
     callbackFailure.foreach(throw _)
   }
 

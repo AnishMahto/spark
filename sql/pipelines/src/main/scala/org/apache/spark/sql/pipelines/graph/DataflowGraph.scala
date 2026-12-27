@@ -21,6 +21,7 @@ import scala.util.Try
 
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.graph.DataflowGraph.mapUnique
 import org.apache.spark.sql.pipelines.util.SchemaInferenceUtils
 import org.apache.spark.sql.types.StructType
@@ -272,19 +273,26 @@ case class DataflowGraph(
   def resolved: Boolean =
     flows.forall(f => resolvedFlow.contains(f.identifier))
 
-  def resolve(sessionCaseSensitive: Boolean): DataflowGraph =
+  def resolve(
+      sessionCaseSensitive: Boolean,
+      interruptTimeoutMs: Long = DataflowGraph.DefaultInterruptTimeoutMs): DataflowGraph =
     DataflowGraphTransformer.withDataflowGraphTransformer(this) { transformer =>
       val coreDataflowNodeProcessor =
         new CoreDataflowNodeProcessor(
           rawGraph = this,
           sessionCaseSensitive = sessionCaseSensitive)
       transformer
-        .transformDownNodes(coreDataflowNodeProcessor.processNode)
+        .transformDownNodes(coreDataflowNodeProcessor.processNode, interruptTimeoutMs)
         .getDataflowGraph
     }
 }
 
 object DataflowGraph {
+
+  /** The termination timeout used by a resolution whose caller is interrupted, by default. */
+  protected[graph] val DefaultInterruptTimeoutMs: Long =
+    SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.defaultValue.get
+
   protected[graph] def mapUnique[K, A](input: Seq[A], tpe: String)(f: A => K): Map[K, A] = {
     val grouped = input.groupBy(f)
     grouped.filter(_._2.length > 1).foreach {

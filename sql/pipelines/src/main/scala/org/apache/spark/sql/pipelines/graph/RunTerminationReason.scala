@@ -110,6 +110,12 @@ case class StreamingSourcesChangedFailure(
 /** Abstract class used to identify failures related to failures stopping an operation/timeouts. */
 abstract class FailureStoppingOperation extends RunFailure {
 
+  /**
+   * A failed stop, or a wait for one that runs out, ends the run as FAILED. This is the one place
+   * that decides the outcome of every such failure.
+   */
+  override def terminalState: RunState = RunState.FAILED
+
   /** Name of the operation that failed to stop. */
   def operation: String
 }
@@ -128,6 +134,18 @@ case class FailureStoppingFlow(flowIdentifiers: Seq[TableIdentifier])
       s"Run is $terminalState since stopping flow execution has failed."
     }
   }
+  override def cause: Option[Throwable] = None
+}
+
+/**
+ * Indicates that the run failed because graph resolution did not finish after the run's caller was
+ * interrupted, within the termination timeout.
+ */
+case class FailureStoppingGraphResolution() extends FailureStoppingOperation {
+  override def isFatal: Boolean = false
+  override def operation: String = "graph resolution"
+  override def message: String =
+    s"Run is $terminalState since stopping graph resolution has failed."
   override def cause: Option[Throwable] = None
 }
 

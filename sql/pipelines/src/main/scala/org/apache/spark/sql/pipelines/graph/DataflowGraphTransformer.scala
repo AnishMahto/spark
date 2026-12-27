@@ -23,7 +23,8 @@ import java.util.concurrent.{
   ConcurrentLinkedQueue,
   ExecutionException,
   ExecutorCompletionService,
-  Future
+  Future,
+  TimeUnit
 }
 
 import scala.jdk.CollectionConverters._
@@ -120,6 +121,7 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
    */
   def transformDownNodes(
       transformer: (GraphElement, Seq[GraphElement]) => Seq[GraphElement],
+      interruptTimeoutMs: Long,
       disableParallelism: Boolean = false): DataflowGraphTransformer = {
     val executor = if (disableParallelism) selfExecutor else fixedPoolExecutor
     val batchSize = if (disableParallelism) 1 else parallelism
@@ -159,6 +161,10 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
     }
 
     while (outstanding > 0 || toBeResolvedFlows.peekFirst() != null) {
+      // An interrupted caller schedules no more flows. The tasks in flight are awaited first.
+      if (Thread.currentThread().isInterrupted) {
+        awaitInFlight(completionService, outstanding, interruptTimeoutMs)
+      }
       // Reap every resolution task that has already finished, without blocking.
       var finished = completionService.poll()
       while (finished != null) {
@@ -302,7 +308,11 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
         // outstanding > 0 guard is required, not redundant: the poll() drain above can take
         // outstanding to 0 with an empty queue, and then there is nothing to wait for - the loop
         // should just exit rather than block forever in take().
-        reap(completionService.take())
+        val finished = try completionService.take() catch {
+          case _: InterruptedException =>
+            awaitInFlight(completionService, outstanding, interruptTimeoutMs)
+        }
+        reap(finished)
       }
     }
 
@@ -348,6 +358,38 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
     viewMap = computeViewMap()
     sinkMap = computeSinkMap()
     this
+  }
+
+  /**
+   * Ends a resolution whose caller was interrupted, once the tasks in flight have finished. The
+   * tasks are not interrupted, since they share file system and catalog clients. The wait ignores
+   * interrupts and is bounded by `timeoutMs`. When it runs out, the run fails naming graph
+   * resolution. Otherwise the caller's interrupt is raised again, so that the run ends as CANCELED.
+   * Either way the interrupt flag is restored before this returns or throws.
+   */
+  private def awaitInFlight(
+      completionService: ExecutorCompletionService[Unit],
+      inFlight: Int,
+      timeoutMs: Long): Nothing = {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    var remaining = inFlight
+    try {
+      while (remaining > 0) {
+        val leftNanos = deadline - System.nanoTime()
+        if (leftNanos <= 0) {
+          throw RunTerminationException(FailureStoppingGraphResolution())
+        }
+        try {
+          if (completionService.poll(leftNanos, TimeUnit.NANOSECONDS) != null) remaining -= 1
+        } catch {
+          // The wait is bounded, so an interrupt during it does not end the wait.
+          case _: InterruptedException =>
+        }
+      }
+      throw new InterruptedException("The caller of graph resolution was interrupted.")
+    } finally {
+      Thread.currentThread().interrupt()
+    }
   }
 
   def getDataflowGraph: DataflowGraph = {

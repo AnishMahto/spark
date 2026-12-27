@@ -1947,6 +1947,94 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  /**
+   * A flow whose plan is built during graph resolution, and holds that resolution task until the
+   * test releases it. Returns the flow definition and the latch the held task counts down on entry.
+   */
+  private def heldResolutionPipeline(
+      input: MemoryStream[Long],
+      entered: CountDownLatch,
+      release: CountDownLatch): TestGraphRegistrationContext = {
+    new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "held_table",
+        query = Option(heldFlowFunc(
+          () => {
+            entered.countDown()
+            release.await(60, TimeUnit.SECONDS)
+            ()
+          },
+          input)))
+    }
+  }
+
+  test("an interrupt waits for a resolution task in flight, then the run reports CANCELED") {
+    val input = newStreamingInput()
+    val resolutionEntered = new CountDownLatch(1)
+    val releaseResolution = new CountDownLatch(1)
+    val pipelineDef = heldResolutionPipeline(input, resolutionEntered, releaseResolution)
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    @volatile var callerInterruptKept = false
+    val (runner, runError) = runInThread {
+      try updateContext.pipelineExecution.runPipeline()
+      finally callerInterruptKept = Thread.currentThread().isInterrupted
+    }
+    try {
+      assert(resolutionEntered.await(60, TimeUnit.SECONDS), "Resolution never reached the flow.")
+      runner.interrupt()
+      // The run must not report while the held resolution task is still running.
+      runner.join(1000)
+      assert(runner.isAlive, "runPipeline returned while a resolution task was still held.")
+      assert(runStates(updateContext).isEmpty, "The run reported before resolution finished.")
+
+      releaseResolution.countDown()
+      runner.join(60 * 1000)
+      assert(!runner.isAlive, "runPipeline did not return after resolution finished.")
+      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+      val states = runStates(updateContext)
+      assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
+      assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
+      assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
+    } finally {
+      releaseResolution.countDown()
+      runner.join(60 * 1000)
+    }
+  }
+
+  test("an interrupt whose resolution outlives the termination timeout fails the run") {
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "1000") {
+      val input = newStreamingInput()
+      val resolutionEntered = new CountDownLatch(1)
+      val releaseResolution = new CountDownLatch(1)
+      val pipelineDef = heldResolutionPipeline(input, resolutionEntered, releaseResolution)
+      val updateContext =
+        TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+      @volatile var callerInterruptKept = false
+      val (runner, runError) = runInThread {
+        try updateContext.pipelineExecution.runPipeline()
+        finally callerInterruptKept = Thread.currentThread().isInterrupted
+      }
+      try {
+        assert(resolutionEntered.await(60, TimeUnit.SECONDS), "Resolution never reached the flow.")
+        runner.interrupt()
+        runner.join(60 * 1000)
+        assert(!runner.isAlive, "runPipeline did not return once its timeout ran out.")
+        assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+        val states = runStates(updateContext)
+        assert(states == Seq(RunState.FAILED), s"The run reported $states.")
+        val failed = updateContext.eventBuffer.getEvents.find(
+          _.details == RunProgress(RunState.FAILED))
+        assert(
+          failed.exists(_.message.contains("graph resolution")),
+          s"The run reported ${failed.map(_.message)}.")
+        assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
+      } finally {
+        releaseResolution.countDown()
+        runner.join(60 * 1000)
+      }
+    }
+  }
+
   test("a second runPipeline call on the same execution fails at once and reports nothing") {
     resetGate()
     val input = newStreamingInput()
