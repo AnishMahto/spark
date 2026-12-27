@@ -146,7 +146,10 @@ class TriggeredGraphExecution(
             // A fatal error from the wind-down has reported the run already. Winding down again
             // would find no running flows and clear the flows that failed to stop.
             if (reportedOutcome.isEmpty) {
-              windDownAndReport(if (stopRequested) RunCanceled() else UnexpectedRunFailure())
+              // A fatal error fails the run whatever stop was requested, as the wind-down's fatal
+              // branch does. A stop requested from a flow's callback does not make it CANCELED.
+              val stopped = stopRequested && !Utils.isFatalError(e)
+              windDownAndReport(if (stopped) RunCanceled() else UnexpectedRunFailure())
             }
             throw e
         } finally {

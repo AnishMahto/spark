@@ -3025,6 +3025,52 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("a stop requested from a fatal attempt's FAILED callback still ends the run as FAILED") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "fatal_stop_mv",
+        query = dfFlowFunc(spark.range(1).toDF()),
+        format = Option(classOf[LinkageErrorTableProvider].getName))
+    }
+    @volatile var runToStop: Option[TriggeredGraphExecution] = None
+    // The callback asks for a stop while the fatal error is being recorded, before the run's outer
+    // handler reads the stop. The run must still report FAILED, not CANCELED.
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.FAILED)) runToStop.foreach(_.requestStop())
+      }
+    }
+    @volatile var terminal: Option[RunTerminationReason] = None
+    val reported = new CountDownLatch(1)
+    val graph = initializeGraph(updateContext)
+    // scalastyle:off throwerror
+    LinkageErrorTableProvider.loadError =
+      Some(new InternalError("The table provider cannot open a table."))
+    // scalastyle:on throwerror
+    val graphExecution = new TriggeredGraphExecution(
+      graph,
+      updateContext,
+      onCompletion = reason => {
+        terminal = Some(reason)
+        reported.countDown()
+      })
+    runToStop = Some(graphExecution)
+    try {
+      graphExecution.start()
+      assert(
+        reported.await(60, TimeUnit.SECONDS),
+        "The run did not report after its write threw a fatal error.")
+      assert(terminal.exists(_.terminalState == RunState.FAILED), s"The run reported $terminal.")
+    } finally {
+      graphExecution.stop()
+      LinkageErrorTableProvider.loadError = None
+    }
+  }
+
   test("a LinkageError from a terminal callback on the graph thread reaches runPipeline's caller") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView("linkage_terminal_mv", query = dfFlowFunc(spark.range(1).toDF()))
