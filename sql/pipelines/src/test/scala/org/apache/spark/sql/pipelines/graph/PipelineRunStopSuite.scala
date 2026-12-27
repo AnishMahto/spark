@@ -2709,6 +2709,59 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       s"The skip events were $skipMessages.")
   }
 
+  test("a stop after a flow fails while another flow runs reports FAILED") {
+    resetGate()
+    val failureRecorded = new CountDownLatch(1)
+    val failingUdf = udf { (value: Long) =>
+      if (value >= 0) throw new RuntimeException("The flow failed.")
+      value
+    }
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "failed_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").select(failingUdf(col("value")))))
+      // One task holds the flow, so the flow is still running when the stop arrives.
+      registerMaterializedView(
+        "held_mv",
+        query = dfFlowFunc(
+          spark.range(3).toDF("value").coalesce(1).filter(blockingUdf(col("value"))))
+      )
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.FAILED)) failureRecorded.countDown()
+      }
+    }
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason)
+    try {
+      withSQLConf(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
+        graphExecution.start()
+        assert(
+          failureRecorded.await(60, TimeUnit.SECONDS),
+          "The flow's failure was never recorded.")
+        assert(
+          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+          "The held flow never started.")
+        graphExecution.stop()
+      }
+    } finally {
+      releaseGate()
+    }
+    assert(terminalReasons.size == 1, s"The run reported $terminalReasons.")
+    assert(
+      terminalReasons.head.isInstanceOf[QueryExecutionFailure],
+      s"The run reported ${terminalReasons.head}, not the failure of its flow.")
+    assert(progressOf(updateContext, "failed_mv").count(_ == FlowStatus.FAILED) == 1)
+  }
+
   test("an interrupt wrapped in a resolution thread's error ends the run as FAILED") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(

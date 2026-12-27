@@ -328,7 +328,10 @@ class TriggeredGraphExecution(
       Thread.interrupted()
     }
     if (stopRequested) {
-      windDownAndReport(RunCanceled())
+      // A failure recorded before the stop decides the outcome, as it does when no stop comes.
+      windDownAndReport(
+        TriggeredGraphExecution.chooseRunTerminationReason(failureTracker.iterator)
+          .getOrElse(RunCanceled()))
     } else if (allFlowsDone) {
       reportTerminalOutcome(getRunTerminationReason)
     } else {
@@ -338,7 +341,7 @@ class TriggeredGraphExecution(
 
   /**
    * Records the final event of a flow attempt whose execution has ended. Only the scheduling thread
-   * records a final event, so a stop that comes later finds the attempt decided.
+   * records such a final event, so a stop that comes later finds the attempt decided.
    */
   private def recordEnded(flowIdentifier: TableIdentifier): Unit = {
     val execution = flowExecutions(flowIdentifier)

@@ -164,7 +164,7 @@ trait FlowExecution {
       _attempt = Option(attempt)
       Option(
         attempt.transform { outcome =>
-          // The scheduling thread records the final event, so this result is only a status. A flow
+          // The scheduling thread decides the final event, so this result is only a status. A flow
           // that was stopped ends as STOPPED, whatever its write did after the stop.
           if (stopped.get()) Success(ExecutionResult.STOPPED)
           else outcome.map(_ => ExecutionResult.FINISHED)
@@ -186,7 +186,7 @@ trait FlowExecution {
   /** Set by the scheduling thread once it has decided this attempt's final event. */
   @volatile private var finalEventDecided = false
 
-  /** Decides this attempt's final event, before the scheduling thread records it. */
+  /** Decides this attempt's final event, before that event is recorded. */
   private[graph] def markFinalEventDecided(): Unit = finalEventDecided = true
 
   /** Whether the final event of this attempt has been decided. */
