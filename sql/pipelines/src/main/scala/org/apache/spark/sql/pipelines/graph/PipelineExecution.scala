@@ -273,7 +273,8 @@ class PipelineExecution(context: PipelineUpdateContext) {
    * SETTING_UP_TABLES, then RUNNING. A stop, or a pending interrupt of the caller, ends the run as
    * CANCELED at the start of the next stage. The one exception is the boundary from RESETTING to
    * SETTING_UP_TABLES: the reset has rolled checkpoints that the tables they belong to must match,
-   * so the tables are materialized before the next stop check.
+   * so the tables are materialized before the next stop check, and a pending interrupt waits for
+   * that check.
    */
   private def runStages(): Unit = {
     val reset = context.fullRefreshTables.nonEmpty
@@ -321,12 +322,18 @@ class PipelineExecution(context: PipelineUpdateContext) {
       cancel()
       None
     } else {
+      // The boundary without a stop check runs its body with a pending interrupt cleared, so that a
+      // reset which returns with the interrupt set does not cut the setup short. The interrupt is
+      // restored after the body, and the next stage's stop check honors it.
+      val deferred = !check && Thread.interrupted()
       try Some(body) catch {
         case e: Throwable if interruptedBy(e) =>
           // The interrupt stays with the caller, as it did before the run started.
           Thread.currentThread().interrupt()
           cancel()
           None
+      } finally {
+        if (deferred) Thread.currentThread().interrupt()
       }
     }
   }

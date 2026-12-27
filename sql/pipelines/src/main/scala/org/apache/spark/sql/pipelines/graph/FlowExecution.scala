@@ -88,9 +88,10 @@ trait FlowExecution {
 
   /**
    * Returns true if and only if this `FlowExecution` has been completed with
-   * either success or an exception.
+   * either success or an exception. The write's own result is read, since the status future
+   * completes only after its transform runs.
    */
-  def isCompleted: Boolean = _future.exists(_.isCompleted)
+  def isCompleted: Boolean = _attempt.exists(_.isCompleted)
 
   /** Returns true iff this `FlowExecution` executes using Spark Structured Streaming. */
   def isStreaming: Boolean
@@ -104,6 +105,9 @@ trait FlowExecution {
 
   /** Tracks the currently running future. */
   private final var _future: Option[Future[ExecutionResult]] = None
+
+  /** Tracks the write's own result, which the scheduling thread reads to classify the attempt. */
+  private final var _attempt: Option[Future[Unit]] = None
 
   /** Context about this pipeline update. */
   def updateContext: PipelineUpdateContext
@@ -127,7 +131,7 @@ trait FlowExecution {
   }
 
   /** Returns an optional exception that occurred during execution, if any. */
-  def exception: Option[Throwable] = _future.flatMap(_.value).flatMap(_.failed.toOption)
+  def exception: Option[Throwable] = _attempt.flatMap(_.value).flatMap(_.failed.toOption)
 
   /**
    * Executes this FlowExecution synchronously to perform its intended update.
@@ -151,12 +155,14 @@ trait FlowExecution {
     val queryOrigin = QueryOrigin(filePath = getOrigin.filePath)
 
     _future = try {
+      val attempt = executeInternal()
+      _attempt = Option(attempt)
       Option(
-        executeInternal().transform { attempt =>
+        attempt.transform { outcome =>
           // The scheduling thread records the final event, so this result is only a status. A flow
           // that was stopped ends as STOPPED, whatever its write did after the stop.
           if (stopped.get()) Success(ExecutionResult.STOPPED)
-          else attempt.map(_ => ExecutionResult.FINISHED)
+          else outcome.map(_ => ExecutionResult.FINISHED)
         }
       )
     } catch {

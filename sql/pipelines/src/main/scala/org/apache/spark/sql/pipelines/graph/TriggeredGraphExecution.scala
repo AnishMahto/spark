@@ -426,11 +426,12 @@ class TriggeredGraphExecution(
   }
 
   /**
-   * Record the specified flow as skipped. This is no-op if the flow is already excluded in the
-   * refresh selection.
+   * Record the specified flow as skipped. This is no-op if the flow is excluded in the refresh
+   * selection, or was already skipped by an earlier upstream failure.
    */
   private def recordSkippedIfSelected(flowIdentifier: TableIdentifier): Unit = {
-    if (pipelineState(flowIdentifier) != StreamState.EXCLUDED) {
+    val state = pipelineState(flowIdentifier)
+    if (state != StreamState.EXCLUDED && state != StreamState.SKIPPED) {
       val flow = graphForExecution.resolvedFlow(flowIdentifier)
       pipelineState.put(flowIdentifier, StreamState.SKIPPED)
       logWarning(
