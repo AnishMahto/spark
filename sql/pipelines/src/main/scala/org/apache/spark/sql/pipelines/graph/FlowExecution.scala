@@ -219,10 +219,11 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
   @volatile private var _streamingQuery: Option[StreamingQuery] = None
 
   /**
-   * A stream's result is its query's. The status future completes only after the query's
-   * `awaitTermination` returns, which can be after the query has ended, so the query alone decides.
+   * A stream has ended once its query has left the streams registry, which releases the query's
+   * name for a retry. `isActive` turns false earlier, and the status future completes later.
    */
-  override def isCompleted: Boolean = _streamingQuery.exists(!_.isActive)
+  override def isCompleted: Boolean =
+    _streamingQuery.exists(query => spark.streams.get(query.id) == null)
 
   override def exception: Option[Throwable] = _streamingQuery.flatMap(_.exception)
 

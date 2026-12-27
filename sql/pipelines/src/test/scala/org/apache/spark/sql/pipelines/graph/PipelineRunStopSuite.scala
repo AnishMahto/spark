@@ -119,25 +119,59 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   private def releaseGate(): Unit = PipelineRunStopSuite.gate.countDown()
 
   /**
-   * Returns the query with its `awaitTermination` held until the latch is released. Only that call
-   * is held: the query runs and fails on its own, so a test can hold a stream's status future
-   * after its query has ended.
+   * Returns the query as a proxy that changes only the calls it is asked to. `awaitTermination`
+   * waits for the gate first, and `isActive` reports `reportedActive` when it is set. The query
+   * runs and ends on its own, so a test can hold a stream's status future after its query has
+   * ended, or report a query that is still registered as inactive.
    */
-  private def awaitTerminationHeld(
+  private def queryWithFakes(
       query: StreamingQuery,
-      release: CountDownLatch): StreamingQuery = {
+      awaitTerminationGate: Option[CountDownLatch] = None,
+      reportedActive: Option[Boolean] = None): StreamingQuery = {
     val handler = new InvocationHandler {
       override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
         if (method.getName == "awaitTermination" && method.getParameterCount == 0) {
-          assert(release.await(60, TimeUnit.SECONDS), "The awaitTermination was never released.")
+          awaitTerminationGate.foreach { gate =>
+            assert(gate.await(60, TimeUnit.SECONDS), "The awaitTermination was never released.")
+          }
         }
-        try method.invoke(query, Option(args).getOrElse(Array.empty[AnyRef]): _*)
-        catch { case e: InvocationTargetException => throw e.getCause }
+        reportedActive match {
+          case Some(active) if method.getName == "isActive" => java.lang.Boolean.valueOf(active)
+          case _ =>
+            try method.invoke(query, Option(args).getOrElse(Array.empty[AnyRef]): _*)
+            catch { case e: InvocationTargetException => throw e.getCause }
+        }
       }
     }
     val queryClass = classOf[StreamingQuery]
     Proxy.newProxyInstance(queryClass.getClassLoader, Array(queryClass), handler)
       .asInstanceOf[StreamingQuery]
+  }
+
+  /**
+   * A streaming table write for the flow, built as the planner builds it. `wrap` changes the query
+   * that the write starts, so a test can change what the query reports.
+   */
+  private def streamWriteOf(
+      updateContext: TestPipelineUpdateContext,
+      flowName: String,
+      trigger: Trigger,
+      wrap: StreamingQuery => StreamingQuery): StreamingTableWrite = {
+    val resolved = initializeGraph(updateContext)
+    val identifier = fullyQualifiedIdentifier(flowName)
+    val checkpoint = Files.createTempDirectory(s"$flowName-checkpoints").resolve("checkpoint")
+    new StreamingTableWrite(
+      identifier = identifier,
+      flow = resolved.resolvedFlow(identifier),
+      graph = resolved,
+      updateContext = updateContext,
+      checkpointPath = checkpoint.toString,
+      trigger = trigger,
+      destination = resolved.table(identifier),
+      sqlConf = Map.empty
+    ) {
+      override def startStream(): StreamingQuery = wrap(super.startStream())
+    }
   }
 
   override def afterEach(): Unit = {
@@ -854,23 +888,12 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         query = Option(dfFlowFunc(input.toDF().filter(failingWhileSetUdf(col("value"))))))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val resolved = initializeGraph(updateContext)
-    val identifier = fullyQualifiedIdentifier("ended_stream")
     val awaitReleased = new CountDownLatch(1)
-    val checkpoint = Files.createTempDirectory("ended-stream-checkpoints").resolve("checkpoint")
-    val execution = new StreamingTableWrite(
-      identifier = identifier,
-      flow = resolved.resolvedFlow(identifier),
-      graph = resolved,
-      updateContext = updateContext,
-      checkpointPath = checkpoint.toString,
-      trigger = Trigger.AvailableNow(),
-      destination = resolved.table(identifier),
-      sqlConf = Map.empty
-    ) {
-      override def startStream(): StreamingQuery =
-        awaitTerminationHeld(super.startStream(), awaitReleased)
-    }
+    val execution = streamWriteOf(
+      updateContext,
+      "ended_stream",
+      Trigger.AvailableNow(),
+      query => queryWithFakes(query, awaitTerminationGate = Some(awaitReleased)))
     PipelineRunStopSuite.failTasks = true
     try {
       execution.executeAsync()
@@ -883,6 +906,37 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     } finally {
       awaitReleased.countDown()
       PipelineRunStopSuite.failTasks = false
+    }
+  }
+
+  test("a registered query has not ended, even if it reports inactive") {
+    resetGate()
+    val input = newStreamingInput()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "registered_stream",
+        query = Option(dfFlowFunc(input.toDF().filter(blockingUdf(col("value"))))))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val execution = streamWriteOf(
+      updateContext,
+      "registered_stream",
+      Trigger.ProcessingTime(1000L),
+      query => queryWithFakes(query, reportedActive = Some(false)))
+    try {
+      execution.executeAsync()
+      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+      // The query is still registered, so its name is held and the stream has not ended.
+      assert(
+        !execution.isCompleted,
+        "The stream was classified as ended while its query was registered.")
+      releaseGate()
+      execution.stop()
+      eventually(timeout(Span(60, Seconds))) {
+        assert(execution.isCompleted, "The stream did not end once its query was stopped.")
+      }
+    } finally {
+      releaseGate()
     }
   }
 
