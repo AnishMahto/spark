@@ -946,6 +946,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val terminated = new CountDownLatch(1)
     val awaitReleased = new CountDownLatch(1)
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    @volatile var attempt: FlowExecution = null
     // The scheduler starts the flow, as it does in a run, with a query that is held after it has
     // terminated and before its result is published.
     val graphExecution = new TriggeredGraphExecution(
@@ -961,6 +962,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         updateContext.flowProgressEventLogger.recordStart(execution)
         flowExecutions.put(flow.identifier, execution)
         execution.executeAsync()
+        attempt = execution
         Option(execution)
       }
     }
@@ -973,6 +975,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       // STOPPED. This is the accepted race in the description's teardown limitation.
       graphExecution.stop()
       awaitReleased.countDown()
+      // The attempt publishes its result after the release. A late event would be recorded before
+      // the attempt's future completes, so the events are checked once it has.
+      val result = ThreadUtils.awaitResult(attempt.getFuture, Duration(60, TimeUnit.SECONDS))
+      assert(result == ExecutionResult.STOPPED, s"The attempt ended as $result.")
       awaitCondition("The run did not report.")(terminalReasons.nonEmpty)
       val statuses = progressOf(updateContext, "stopped_after_termination")
       assert(statuses.count(_ == FlowStatus.STOPPED) == 1, s"The flow's statuses were $statuses.")
