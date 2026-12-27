@@ -29,6 +29,7 @@ import java.util.concurrent.{
 import scala.collection.mutable
 import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
+import scala.util.{Failure, Try}
 import scala.util.control.NonFatal
 
 import com.google.common.util.concurrent.Uninterruptibles
@@ -114,6 +115,10 @@ class TriggeredGraphExecution(
       reason
     } catch {
       case e: RunTerminationException => e.reason
+      case e: Throwable if Utils.isFatalError(e) =>
+        // The run is reported before a fatal error propagates, so it is never left unreported.
+        reportTerminalOutcome(if (stopRequested) RunCanceled() else UnexpectedRunFailure())
+        throw e
       case NonFatal(e) =>
         logError(s"Exception thrown while stopping the update...", e)
         // As on the thread's own failure path, a stop that was requested keeps the run canceled.
@@ -459,7 +464,7 @@ class TriggeredGraphExecution(
     // 16 is the default of maxConcurrentFlows, so that by default all flows are stopped at once.
     val stopPool = ThreadUtils.newDaemonCachedThreadPool("stop-flow", 16)
     flowsFailedToStop = try {
-      running.toSeq.map { flowName =>
+      val stops = running.toSeq.map { flowName =>
         stopPool.submit(new Callable[Option[TableIdentifier]] {
           override def call(): Option[TableIdentifier] = {
             flowExecutions.get(flowName).flatMap { f =>
@@ -474,7 +479,14 @@ class TriggeredGraphExecution(
             }
           }
         })
-      }.flatMap(Uninterruptibles.getUninterruptibly(_)) // The flows must stop before the report.
+      }
+      // Every stop is awaited before a failure is rethrown, so that no flow is still stopping when
+      // the run reports.
+      val outcomes = stops.map(stop => Try(Uninterruptibles.getUninterruptibly(stop)))
+      outcomes.collectFirst { case Failure(e) => e }.foreach { e =>
+        throw Option(e.getCause).getOrElse(e)
+      }
+      outcomes.flatMap(_.get)
     } finally {
       stopPool.shutdown()
     }

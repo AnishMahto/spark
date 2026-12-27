@@ -1038,6 +1038,58 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(spark.streams.active.isEmpty, s"Streams are active: ${spark.streams.active.toSeq}")
   }
 
+  test("a stop waits for every stop task before a fatal error reaches the report") {
+    resetGate()
+    val fatalInput = newStreamingInput()
+    val heldInput = newStreamingInput()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "fatal_stream",
+        query = Option(dfFlowFunc(fatalInput.toDF().filter(blockingUdf(col("value")))))
+      )
+      registerTable(
+        "held_stream",
+        query = Option(dfFlowFunc(heldInput.toDF().filter(blockingUdf(col("value")))))
+      )
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    @volatile var heldStopped = false
+    @volatile var heldStoppedAtReport = Option.empty[Boolean]
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => {
+        terminalReasons = terminalReasons :+ reason
+        heldStoppedAtReport = Some(heldStopped)
+      }) {
+      override def stopFlow(pf: FlowExecution): Unit = {
+        if (pf.identifier == fullyQualifiedIdentifier("fatal_stream")) {
+          // scalastyle:off throwerror
+          throw new InternalError("The flow cannot be stopped.")
+          // scalastyle:on throwerror
+        }
+        // The held flow's stop takes a while, so a report that does not wait for it sees the flow
+        // still running.
+        Thread.sleep(500)
+        super.stopFlow(pf)
+        heldStopped = true
+      }
+    }
+    graphExecution.start()
+    awaitCondition("The streams never started.") {
+      progressOf(updateContext, "fatal_stream").contains(FlowStatus.RUNNING) &&
+        progressOf(updateContext, "held_stream").contains(FlowStatus.RUNNING)
+    }
+
+    graphExecution.stop()
+
+    assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+    assert(
+      heldStoppedAtReport.contains(true),
+      s"The run reported before the held flow stopped: $heldStoppedAtReport.")
+  }
+
   test("a stop that times out leaves the flows and the report to the control thread") {
     // The control thread hangs in the second stream's startup, past the stop's timeout.
     resetGate()
