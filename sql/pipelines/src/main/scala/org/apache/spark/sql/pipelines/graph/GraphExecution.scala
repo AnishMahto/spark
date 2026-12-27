@@ -126,7 +126,8 @@ abstract class GraphExecution(
           // The stop's error is the one the run reports, so a FAILED callback that also throws is
           // attached to it. A fatal error from the callback still propagates.
           case recordingError: Throwable if !Utils.isFatalError(recordingError) =>
-            e.addSuppressed(recordingError)
+            // addSuppressed rejects the error itself, which a rethrowing callback passes.
+            if (recordingError ne e) e.addSuppressed(recordingError)
         }
         throw e
     }

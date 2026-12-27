@@ -1029,6 +1029,80 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       s"The skip events were $skipMessages.")
   }
 
+  test("a stop error is rethrown as is when the FAILED event of its flow rethrows it") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView("rethrown_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
+    }
+    val graph = pipelineDef.toDataflowGraph
+    val stopFailure = new IllegalStateException("The flow cannot be stopped.")
+    val context = new TestPipelineUpdateContext(spark, graph, storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.FAILED)) throw stopFailure
+      }
+    }
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(context),
+      context,
+      onCompletion = _ => ())
+    val unstoppable = new FlowExecution {
+      override def identifier: TableIdentifier = fullyQualifiedIdentifier("rethrown_mv")
+      override def getOrigin: QueryOrigin = QueryOrigin()
+      override def isStreaming: Boolean = false
+      override def executeInternal(): Future[Unit] = Future.successful(())
+      override def destination: Output = graph.output.values.head
+      override def updateContext: PipelineUpdateContext = context
+      override def stop(): Unit = throw stopFailure
+    }
+    // Suppressing the error with itself would throw IllegalArgumentException instead.
+    val stopError = intercept[IllegalStateException] {
+      graphExecution.stopFlow(unstoppable)
+    }
+    assert(stopError eq stopFailure, s"The stop reported $stopError.")
+  }
+
+  test("a stop requested from a FAILED callback gives queued dependents the stop's reason") {
+    // The UDF fails when the flow runs, so the flow starts and then ends as a failure.
+    val failingUdf = udf { (value: Long) =>
+      if (value >= 0) throw new RuntimeException("The upstream failed.")
+      value
+    }
+    @volatile var stoppable: Option[TriggeredGraphExecution] = None
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "callback_failed_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").select(failingUdf(col("value")))))
+      registerMaterializedView("callback_queued_mv", query = readFlowFunc("callback_failed_mv"))
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        // The stop is requested while the failure is recorded on the scheduling thread's poll.
+        if (event.details == FlowProgress(FlowStatus.FAILED)) stoppable.foreach(_.stop())
+      }
+    }
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    withSQLConf(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
+      val graphExecution = new TriggeredGraphExecution(
+        initializeGraph(updateContext),
+        updateContext,
+        onCompletion = reason => terminalReasons = terminalReasons :+ reason)
+      stoppable = Some(graphExecution)
+      graphExecution.start()
+      graphExecution.awaitCompletion()
+    }
+    assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+    val skipMessages = updateContext.eventBuffer.getEvents
+      .filter(_.details == FlowProgress(FlowStatus.SKIPPED))
+      .map(_.message)
+    assert(
+      skipMessages.size == 1 && skipMessages.head.endsWith("SKIPPED because the run was stopped."),
+      s"The skip events were $skipMessages.")
+  }
+
   test("an interrupt in a flow's startup during a stop ends the run CANCELED") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
