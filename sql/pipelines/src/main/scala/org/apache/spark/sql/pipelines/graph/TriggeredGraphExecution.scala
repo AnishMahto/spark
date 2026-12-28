@@ -375,6 +375,8 @@ class TriggeredGraphExecution(
       pipelineState.put(flowIdentifier, StreamState.TERMINATED_WITH_ERROR)
     }
     val prevFailureCount = failureTracker.get(flowIdentifier).map(_.numFailures).getOrElse(0)
+    // Read once, so that the scheduler and the failure event agree on the limit.
+    val maxRetryAttempts = maxRetryAttemptsForFlow(flowIdentifier)
     val flow = graphForExecution.resolvedFlow(flowIdentifier)
 
     failureTracker.put(
@@ -387,7 +389,7 @@ class TriggeredGraphExecution(
           ex = e,
           flowDisplayName = flow.displayName,
           currentNumTries = prevFailureCount + 1,
-          maxAllowedRetries = maxRetryAttemptsForFlow(flowIdentifier)
+          maxAllowedRetries = maxRetryAttempts
         )
       )
     )
@@ -399,7 +401,7 @@ class TriggeredGraphExecution(
         flow = flow,
         shouldRethrow = false,
         prevFailureCount = prevFailureCount,
-        maxRetries = maxRetryAttemptsForFlow(flowIdentifier),
+        maxRetries = maxRetryAttempts,
         onRetry = {
           env.flowProgressEventLogger.recordFailed(
             flow = flow,

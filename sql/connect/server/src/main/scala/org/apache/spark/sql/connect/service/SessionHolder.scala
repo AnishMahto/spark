@@ -592,7 +592,6 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     }
     runs.foreach { case (graphId, context) =>
       context.pipelineExecution.requestStop()
-      // Only the snapshot's entry goes, so a run registered after the snapshot stays.
       pipelineExecutions.remove(graphId, context)
     }
   }
