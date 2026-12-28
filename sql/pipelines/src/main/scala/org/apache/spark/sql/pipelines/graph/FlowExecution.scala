@@ -164,7 +164,7 @@ trait FlowExecution {
           // status. A flow that was stopped ends as STOPPED, whatever its write did after the stop.
           if (stopped.get()) Success(ExecutionResult.STOPPED)
           else outcome.map(_ => ExecutionResult.FINISHED)
-        }
+        }(ExecutionContext.parasitic) // Inline: the run's pool may already be shut down by now.
       )
     } catch {
       case NonFatal(e) =>
