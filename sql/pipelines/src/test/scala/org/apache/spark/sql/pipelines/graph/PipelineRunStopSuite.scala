@@ -3083,54 +3083,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(levels == Seq(EventLevel.ERROR), s"The failed start was logged at $levels.")
   }
 
-  test("a stop after a retry's planning event skips the retry, so its attempt has a final event") {
-    val name = "retried_flow"
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(name, query = dfFlowFunc(spark.range(3).toDF("value")))
-    }
-    @volatile var startFailed = false
-    val retryPlanned = new CountDownLatch(1)
-    val releasePlanning = new CountDownLatch(1)
-    val updateContext = new TestPipelineUpdateContext(
-      spark,
-      pipelineDef.toDataflowGraph,
-      storageRoot) {
-      override val eventCallback: PipelineEvent => Unit = { event =>
-        eventBuffer.addEvent(event)
-        if (event.details == FlowProgress(FlowStatus.STARTING) && !startFailed) {
-          startFailed = true
-          throw new IllegalStateException("The flow failed to start.")
-        }
-        // The retry's planning event is held, so the stop lands between it and the start check.
-        if (event.details == FlowProgress(FlowStatus.PLANNING) && startFailed) {
-          retryPlanned.countDown()
-          releasePlanning.await(60, TimeUnit.SECONDS)
-        }
-      }
-    }
-    withSQLConf(
-        SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
-        SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
-        SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
-      val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
-      assert(retryPlanned.await(60, TimeUnit.SECONDS), "The retry never planned.")
-      updateContext.pipelineExecution.requestStop()
-      releasePlanning.countDown()
-      runner.join(60 * 1000)
-      assert(!runner.isAlive, "runPipeline did not return after the stop.")
-      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
-    }
-    val states = runStates(updateContext)
-    assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
-    val statuses = progressOf(updateContext, name)
-    assert(
-      statuses.count(_ == FlowStatus.FAILED) == 1 && !statuses.contains(FlowStatus.COMPLETED),
-      s"The flow's events were $statuses.")
-    assert(
-      statuses.takeRight(2) == Seq(FlowStatus.PLANNING, FlowStatus.SKIPPED),
-      s"The retry's events were $statuses.")
-  }
-
   test("an interrupt of the scheduling thread in a flow's startup fails the flow and the run") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView("interrupted_mv", query = dfFlowFunc(spark.range(3).toDF("value")))

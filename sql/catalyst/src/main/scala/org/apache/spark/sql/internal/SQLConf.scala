@@ -10955,7 +10955,7 @@ object SQLConf {
         "reasonably can.")
       .version("4.1.0")
       .timeConf(TimeUnit.MILLISECONDS)
-      .checkValue(v => v > 0L, "Timeout for lock must be at least 1 millisecond.")
+      .checkValue(v => v > 0L, "Termination timeout must be at least 1 millisecond.")
       .createWithDefault(60 * 60 * 1000)
   }
 
