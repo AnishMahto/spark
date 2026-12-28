@@ -20,7 +20,8 @@ package org.apache.spark.sql.pipelines.utils
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.pipelines.logging.PipelineEvent
+import org.apache.spark.sql.pipelines.common.RunState
+import org.apache.spark.sql.pipelines.logging.{PipelineEvent, RunProgress}
 
 /**
  * An in-memory buffer which contains the internal events that are emitted during a run of a
@@ -34,14 +35,28 @@ class PipelineRunEventBuffer extends Logging {
    */
   private val events = ArrayBuffer[PipelineEvent]()
 
+  // The events recorded up to the run's terminal event. A run reports one, after its flows' final
+  // events, so a test can compare what a run reported with what was recorded afterwards.
+  private var eventsAtTerminal: Option[Seq[PipelineEvent]] = None
+
   def addEvent(event: PipelineEvent): Unit = synchronized {
     val eventToAdd = event
     events.append(eventToAdd)
+    event.details match {
+      case RunProgress(RunState.COMPLETED | RunState.FAILED | RunState.CANCELED)
+          if eventsAtTerminal.isEmpty =>
+        eventsAtTerminal = Some(events.toSeq)
+      case _ =>
+    }
   }
 
   def clear(): Unit = synchronized {
     events.clear()
+    eventsAtTerminal = None
   }
 
   def getEvents: Seq[PipelineEvent] = events.toSeq
+
+  /** The events as of the run's terminal event, if the run has reported one. */
+  def getEventsAtTerminal: Option[Seq[PipelineEvent]] = synchronized { eventsAtTerminal }
 }
