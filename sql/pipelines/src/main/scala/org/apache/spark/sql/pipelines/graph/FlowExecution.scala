@@ -364,13 +364,19 @@ class BatchTableWrite(
       if (pending.isEmpty) return
       spark.sparkContext.cancelJobsWithTag(jobTag)
       // Waits on the write itself, so its end is seen as soon as it happens. The wait is capped, so
-      // the cancel is sent again for a write that submits a job after an earlier cancel.
-      val wait = Duration(math.min(100000000L, nanosLeft), TimeUnit.NANOSECONDS)
-      try {
-        // The write has ended within the deadline, so the stop is complete.
-        ThreadUtils.awaitReady(pending.get, wait)
+      // the cancel is sent again for a write that submits a job after an earlier cancel. Its length
+      // is taken after the cancel, so the wait does not run past the deadline.
+      val remaining = math.max(0L, timeoutNanos - (System.nanoTime() - start))
+      val wait = Duration(math.min(100000000L, remaining), TimeUnit.NANOSECONDS)
+      try ThreadUtils.awaitReady(pending.get, wait)
+      catch { case _: TimeoutException => }
+      // The end counts only if SDP observes it before the deadline, so the clock is read here.
+      if (pending.get.isCompleted) {
+        if (System.nanoTime() - start > timeoutNanos) {
+          throw new TimeoutException(s"Failed to stop the write of flow $identifier.")
+        }
         return
-      } catch { case _: TimeoutException => }
+      }
     }
   }
 
