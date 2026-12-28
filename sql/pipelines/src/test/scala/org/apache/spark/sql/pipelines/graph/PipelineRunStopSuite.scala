@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.pipelines.graph
 
-import java.io.{InterruptedIOException, IOException}
+import java.io.InterruptedIOException
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
@@ -65,25 +65,11 @@ object PipelineRunStopSuite {
   /** When set, the next checkpoint directory a run creates is held until its latch is released. */
   @volatile var holdCheckpointMkdirs: Option[(CountDownLatch, CountDownLatch)] = None
 
-  /** When set, the next checkpoint directory a run creates interrupts the creating thread. */
-  @volatile var interruptCheckpointMkdirs: Boolean = false
-
   /** When set, every task of the test's stream fails, so its query fails. */
   @volatile var failTasks: Boolean = false
 
-  /** When set, deletes outside checkpoint directories fail, as a table truncation's would. */
-  @volatile var failTableDeletes: Boolean = false
-
   /** When set, creating a checkpoint directory fails with an interrupt-type I/O error. */
   @volatile var failCheckpointMkdirsWithInterruptedIO: Boolean = false
-
-  /** Raises the interrupt once the first checkpoint directory of the reset has been created. */
-  def afterMkdirs(path: String): Unit = {
-    if (interruptCheckpointMkdirs && path.contains("_checkpoints")) {
-      interruptCheckpointMkdirs = false
-      Thread.currentThread().interrupt()
-    }
-  }
 
   def onMkdirs(path: String): Unit = {
     if (path.contains("_checkpoints")) {
@@ -104,16 +90,7 @@ class HoldingLocalFileSystem extends RawLocalFileSystem {
       throw new InterruptedIOException("The checkpoint directory's I/O was interrupted.")
     }
     PipelineRunStopSuite.onMkdirs(f.toString)
-    val created = super.mkdirs(f)
-    PipelineRunStopSuite.afterMkdirs(f.toString)
-    created
-  }
-
-  override def delete(f: org.apache.hadoop.fs.Path, recursive: Boolean): Boolean = {
-    if (PipelineRunStopSuite.failTableDeletes && !f.toString.contains("_checkpoints")) {
-      throw new IOException("The table setup cannot delete its data.")
-    }
-    super.delete(f, recursive)
+    super.mkdirs(f)
   }
 }
 
@@ -769,46 +746,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         "The stream was not classified as ended once its teardown ended.")
     }
     assert(execution.exception.isDefined, "The stream's failure was not recorded.")
-  }
-
-  test("a table setup that throws after a pending reset interrupt ends the run as CANCELED") {
-    resetGate()
-    releaseGate()
-    val input = newStreamingInput()
-    def pipeline: DataflowGraph = streamingPipeline(input, "held_stream").toDataflowGraph
-    val root = Files.createTempDirectory("reset-setup-checkpoints").toFile.getCanonicalPath
-    val tableName = fullyQualifiedIdentifier("held_stream").quotedString
-    spark.conf.set("fs.file.impl", classOf[HoldingLocalFileSystem].getName)
-    spark.conf.set("fs.file.impl.disable.cache", "true")
-    try {
-      // A first run that completes, so that the full refresh has a table to truncate.
-      val firstRun = TestPipelineUpdateContext(spark, pipeline, root)
-      firstRun.pipelineExecution.runPipeline()
-      assert(runStates(firstRun) == Seq(RunState.COMPLETED))
-      assert(spark.table(tableName).count() > 0L, "The first run wrote no rows.")
-
-      // The first checkpoint the reset creates interrupts the run's thread, so the interrupt is
-      // pending when the reset returns. The table setup then fails to delete the table's data.
-      PipelineRunStopSuite.interruptCheckpointMkdirs = true
-      PipelineRunStopSuite.failTableDeletes = true
-      val fullRefresh = TestPipelineUpdateContext(
-        spark, pipeline, root, fullRefreshTables = AllTables)
-      val (runner, runError) = runInThread(fullRefresh.pipelineExecution.runPipeline())
-      runner.join(60 * 1000)
-      assert(!runner.isAlive, "The full refresh did not return.")
-      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
-      assert(runStates(fullRefresh) == Seq(RunState.CANCELED))
-      assert(spark.table(tableName).count() > 0L, "The failed table setup truncated the table.")
-      val started = flowStatuses(fullRefresh).filter { status =>
-        status == FlowStatus.STARTING || status == FlowStatus.RUNNING
-      }
-      assert(started.isEmpty, s"A flow started: $started")
-    } finally {
-      PipelineRunStopSuite.interruptCheckpointMkdirs = false
-      PipelineRunStopSuite.failTableDeletes = false
-      spark.conf.unset("fs.file.impl")
-      spark.conf.unset("fs.file.impl.disable.cache")
-    }
   }
 
   test("an interrupted wait for a run's completion returns at once, and keeps the interrupt") {

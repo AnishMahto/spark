@@ -220,9 +220,9 @@ class PipelineExecution(context: PipelineUpdateContext) extends Logging {
    * Runs the stages of an update in order: INITIALIZING, RESETTING (a full refresh only),
    * SETTING_UP_TABLES, then RUNNING. A stop, or a pending interrupt of the caller, ends the run as
    * CANCELED at the start of the next stage. The one exception is the boundary from RESETTING to
-   * SETTING_UP_TABLES: the reset has rolled checkpoints that the tables they belong to must match,
-   * so the tables are materialized before the next stop check, and a pending interrupt waits for
-   * that check.
+   * SETTING_UP_TABLES, which has no stop check: the reset has rolled checkpoints that the tables
+   * they belong to must match, so the tables are materialized first, and a caller's interrupt can
+   * still cut that materialization short.
    */
   private def runStages(): Unit = {
     val reset = context.fullRefreshTables.nonEmpty
@@ -270,15 +270,11 @@ class PipelineExecution(context: PipelineUpdateContext) extends Logging {
       cancel()
       None
     } else {
-      // The boundary without a stop check runs its body with a pending interrupt cleared, so that a
-      // reset which returns with the interrupt set does not cut the setup short. The interrupt is
-      // restored after the body. A body that throws a non-fatal error while a stop is pending, or
-      // while the interrupt was, ends the run as CANCELED. A fatal error propagates to the run's
-      // FAILED report. The next stage's stop check honors a stop otherwise.
-      val deferred = !check && Thread.interrupted()
+      // A body that throws a non-fatal error while a stop is pending, or while the interrupt is
+      // set, ends the run as CANCELED. A fatal error propagates to the run's FAILED report. The
+      // next stage's stop check honors a stop otherwise.
       try Some(body) catch {
-        case e: Throwable
-            if !Utils.isFatalError(e) && (deferred || stopRequested || interruptedBy(e)) =>
+        case e: Throwable if !Utils.isFatalError(e) && (stopRequested || interruptedBy(e)) =>
           // The caller's interrupt is the stop itself, so only another failure is logged.
           if (!interruptedBy(e)) {
             logWarning("A setup step failed after the run was stopped; the run is CANCELED.", e)
@@ -287,8 +283,6 @@ class PipelineExecution(context: PipelineUpdateContext) extends Logging {
           if (interruptedBy(e)) Thread.currentThread().interrupt()
           cancel()
           None
-      } finally {
-        if (deferred) Thread.currentThread().interrupt()
       }
     }
   }
