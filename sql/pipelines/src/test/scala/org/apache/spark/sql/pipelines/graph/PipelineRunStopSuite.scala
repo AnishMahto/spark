@@ -3424,6 +3424,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val startups = new AtomicInteger()
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    @volatile var statusesAtTerminal: Seq[FlowStatus] = Nil
     PipelineRunStopSuite.failTasks = true
     try {
       withSQLConf(
@@ -3433,7 +3434,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         val graphExecution = new TriggeredGraphExecution(
           initializeGraph(updateContext),
           updateContext,
-          onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+          onCompletion = reason => {
+            terminalReasons = terminalReasons :+ reason
+            statusesAtTerminal = progressOf(updateContext, "retried_stream")
+          }) {
           override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
             // The first attempt's query fails. The retry's query runs, so its tasks succeed.
             if (startups.incrementAndGet() == 2) PipelineRunStopSuite.failTasks = false
@@ -3447,14 +3451,22 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       PipelineRunStopSuite.failTasks = false
     }
     assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
-    // The listener records a query's start before the start returns, so the retry's RUNNING is
-    // recorded by the time the run completes. The wait keeps the check independent of that order.
-    awaitCondition("The retry's RUNNING was never recorded.")(
-      progressOf(updateContext, "retried_stream").count(_ == FlowStatus.RUNNING) == 2)
-    val statuses = progressOf(updateContext, "retried_stream")
+    // The events are taken in the terminal callback, and their order is checked in full. A retry's
+    // RUNNING that arrives after its COMPLETED, or after the run reports, fails the check.
+    val expected = Seq(
+      FlowStatus.QUEUED,
+      FlowStatus.STARTING,
+      FlowStatus.RUNNING,
+      FlowStatus.FAILED,
+      FlowStatus.STARTING,
+      FlowStatus.RUNNING,
+      FlowStatus.COMPLETED)
     assert(
-      statuses.count(_ == FlowStatus.FAILED) == 1 && statuses.count(_ == FlowStatus.COMPLETED) == 1,
-      s"The flow's events were $statuses.")
+      statusesAtTerminal == expected,
+      s"The flow's events at the run's end were $statusesAtTerminal.")
+    assert(
+      progressOf(updateContext, "retried_stream") == expected,
+      "A flow event arrived after the run reported.")
   }
 }
 
