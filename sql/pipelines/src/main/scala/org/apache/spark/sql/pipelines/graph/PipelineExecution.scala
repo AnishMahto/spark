@@ -282,7 +282,10 @@ class PipelineExecution(context: PipelineUpdateContext) extends Logging {
       try Some(body) catch {
         case e: Throwable
             if !Utils.isFatalError(e) && (deferred || stopRequested || interruptedBy(e)) =>
-          logWarning("A setup step failed after the run was stopped; the run is CANCELED.", e)
+          // The caller's interrupt is the stop itself, so only another failure is logged.
+          if (!interruptedBy(e)) {
+            logWarning("A setup step failed after the run was stopped; the run is CANCELED.", e)
+          }
           // The caller's interrupt, if it caused the failure, stays with the caller.
           if (interruptedBy(e)) Thread.currentThread().interrupt()
           cancel()
