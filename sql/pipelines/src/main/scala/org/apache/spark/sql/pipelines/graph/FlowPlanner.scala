@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import scala.concurrent.ExecutionContext
+
 import org.apache.spark.sql.pipelines.autocdc.ScdType
 import org.apache.spark.sql.streaming.Trigger
 
@@ -28,11 +30,12 @@ import org.apache.spark.sql.streaming.Trigger
  * @param updateContext `PipelineUpdateContext` for this pipeline update (shared across flows).
  * @param triggerFor    Function that returns the correct streaming Trigger for the specified
  *                      `Flow`.
+ * @param executionContext The run's context, whose pool runs the flows that are planned.
  */
 class FlowPlanner(
     graph: DataflowGraph,
     updateContext: PipelineUpdateContext,
-    triggerFor: Flow => Trigger) {
+    triggerFor: Flow => Trigger)(implicit executionContext: ExecutionContext) {
 
   /**
    * Turns a [[Flow]] into an executable [[FlowExecution]].

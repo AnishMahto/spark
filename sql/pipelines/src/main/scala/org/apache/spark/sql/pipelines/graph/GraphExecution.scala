@@ -17,12 +17,17 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import java.util.UUID
+import java.util.concurrent.ThreadPoolExecutor
+
+import scala.concurrent.ExecutionContext
+
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.logging.StreamListener
 import org.apache.spark.sql.streaming.Trigger
-import org.apache.spark.util.Utils
+import org.apache.spark.util.{ThreadUtils, Utils}
 
 abstract class GraphExecution(
     val graphForExecution: DataflowGraph,
@@ -38,6 +43,13 @@ abstract class GraphExecution(
   val flowExecutions = new collection.concurrent.TrieMap[TableIdentifier, FlowExecution]
 
   /**
+   * The pool that runs this run's flows. Each run has its own pool, so its threads inherit only
+   * this run's state. It is shut down once the run reports.
+   */
+  private[graph] val flowExecutionPool: ThreadPoolExecutor =
+    ThreadUtils.newDaemonCachedThreadPool(s"FlowExecution-${UUID.randomUUID()}")
+
+  /**
    * Planner use to convert each logical dataflow (i.e., `Flow`) defined in the
    * `DataflowGraph` into a concrete execution plan `FlowExecution` used by the
    * pipeline execution.
@@ -46,7 +58,7 @@ abstract class GraphExecution(
     graph = graphForExecution,
     updateContext = env,
     triggerFor = streamTrigger
-  )
+  )(ExecutionContext.fromExecutor(flowExecutionPool))
 
   /** Listener to process streaming events and metrics. */
   private val streamListener = new StreamListener(env, graphForExecution)

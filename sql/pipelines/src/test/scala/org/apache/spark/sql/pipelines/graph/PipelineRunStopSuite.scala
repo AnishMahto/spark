@@ -26,7 +26,6 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReferenc
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
-import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 import com.google.common.util.concurrent.Uninterruptibles
@@ -238,7 +237,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       trigger = trigger,
       destination = resolved.table(identifier),
       sqlConf = Map.empty
-    ) {
+    )(ExecutionContext.global) {
       override def startStream(): StreamingQuery = wrap(super.startStream())
     }
   }
@@ -725,60 +724,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     )
   }
 
-  /**
-   * Runs `f` on every thread of the flow pool, and returns the results, which must not be null.
-   * Each task holds its thread until every task has started, so each thread takes one.
-   */
-  private def onEveryPoolThread[T](f: => T): Seq[T] = {
-    val tasks = FlowExecution.threadPool.getPoolSize + 8
-    val started = new CountDownLatch(tasks)
-    val release = new CountDownLatch(1)
-    val results = new ConcurrentLinkedQueue[T]()
-    (1 to tasks).foreach { _ =>
-      FlowExecution.threadPool.execute { () =>
-        results.add(f)
-        started.countDown()
-        release.await(60, TimeUnit.SECONDS)
-      }
-    }
-    assert(started.await(60, TimeUnit.SECONDS), "The pool's threads did not all start.")
-    release.countDown()
-    results.asScala.toSeq
-  }
-
-  test("a batch write does not carry a job tag that another run left on its pool thread") {
-    resetGate()
-    val tagOfOtherRun = s"other-run-${UUID.randomUUID()}"
-    onEveryPoolThread(spark.sparkContext.addJobTag(tagOfOtherRun))
-    awaitCondition("The pool's threads did not go idle.")(
-      FlowExecution.threadPool.getActiveCount == 0)
-    val workers = FlowExecution.threadPool.getPoolSize
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        "blocked_mv",
-        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
-      )
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
-    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The batch job never started.")
-    // The write must run on a tagged worker, or the cancel below would not test the leak.
-    assert(
-      FlowExecution.threadPool.getPoolSize == workers,
-      "The write did not run on a tagged pool thread.")
-    // The write belongs to this run. The cancel's result lists the jobs it cancelled, once the
-    // scheduler has processed the cancel.
-    val cancelled = ThreadUtils.awaitResult(
-      spark.sparkContext.cancelJobsWithTagWithFuture(tagOfOtherRun, "test"),
-      Duration(60, TimeUnit.SECONDS))
-    assert(cancelled.isEmpty, s"The other run's cancel reached ${cancelled.size} job(s).")
-    releaseGate()
-    runner.join(60 * 1000)
-    assert(!runner.isAlive, "The run did not return.")
-    assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
-    assert(runStates(updateContext) == Seq(RunState.COMPLETED), s"${runStates(updateContext)}")
-  }
-
   test("a failed attempt leaves no thread-local state on the thread that ran it") {
     val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
     val ec = ExecutionContext.fromExecutor(worker)
@@ -856,8 +801,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       updateContext.unresolvedGraph.resolve(caseSensitive).validate(caseSensitive)
     val initializedGraph = DatasetManager.materializeDatasets(resolvedGraph, updateContext)
     val flow = initializedGraph.resolvedFlow(fullyQualifiedIdentifier("unstarted_mv"))
-    val execution = new FlowPlanner(initializedGraph, updateContext, _ => Trigger.AvailableNow())
-      .plan(flow)
+    val execution = new FlowPlanner(initializedGraph, updateContext, _ => Trigger.AvailableNow())(
+      ExecutionContext.global).plan(flow)
 
     execution.stop()
     execution.executeAsync()
@@ -914,6 +859,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     Seq(true, false).foreach { stopFirst =>
       val delivered = Promise[Unit]()
       val flow = new FlowExecution {
+        override implicit def executionContext: ExecutionContext = ExecutionContext.global
         override def identifier: TableIdentifier = TableIdentifier("settled")
         override def getOrigin: QueryOrigin = QueryOrigin()
         override def isStreaming: Boolean = false
@@ -1346,6 +1292,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val query = Mockito.mock(classOf[StreamingQuery])
     Mockito.doThrow(new InternalError("The query cannot be stopped.")).when(query).stop()
     val flow = new StreamingFlowExecution {
+      override implicit def executionContext: ExecutionContext = ExecutionContext.global
       override def identifier: TableIdentifier = fullyQualifiedIdentifier("stopped_query_mv")
       override def getOrigin: QueryOrigin = QueryOrigin()
       override def updateContext: PipelineUpdateContext = context
@@ -1385,6 +1332,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       context,
       onCompletion = _ => ())
     val unstoppable = new FlowExecution {
+      override implicit def executionContext: ExecutionContext = ExecutionContext.global
       override def identifier: TableIdentifier = fullyQualifiedIdentifier("unstoppable_mv")
       override def getOrigin: QueryOrigin = QueryOrigin()
       override def isStreaming: Boolean = false

@@ -18,10 +18,9 @@
 package org.apache.spark.sql.pipelines.graph
 
 import java.util.UUID
-import java.util.concurrent.{CancellationException, ThreadPoolExecutor, TimeoutException, TimeUnit}
+import java.util.concurrent.{CancellationException, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
-import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
 import scala.util.{Failure, Success}
@@ -119,10 +118,8 @@ trait FlowExecution {
   protected def sessionCaseSensitive: Boolean =
     spark.sessionState.conf.caseSensitiveAnalysis
 
-  /** The thread execution context for the current `FlowExecution`. */
-  implicit val executionContext: ExecutionContext = {
-    ExecutionContext.fromExecutor(FlowExecution.threadPool)
-  }
+  /** The execution context of this flow's run, whose pool runs the flow's tasks. */
+  implicit def executionContext: ExecutionContext
 
   /**
    * Stops execution of this `FlowExecution`. If you override this, please be sure to
@@ -200,11 +197,6 @@ object FlowExecution {
     case other => other
   }
 
-  /** A thread pool used to execute `FlowExecutions`. */
-  private[graph] val threadPool: ThreadPoolExecutor = {
-    ThreadUtils.newDaemonCachedThreadPool("FlowExecution")
-  }
-
   /**
    * Runs `body` in a future that always completes, so that a waiter never waits for a body that has
    * already exited. Scala's `Future` leaves it incomplete when `body` throws an error that
@@ -216,40 +208,21 @@ object FlowExecution {
   private[graph] def completingFuture[T](
       spark: SparkSession)(body: => T)(implicit ec: ExecutionContext): Future[T] = {
     val promise = Promise[T]()
-    // A pool thread outlives the run that submitted the body, so the body runs with that run's
-    // thread-local state, captured here, on the submitting thread.
+    // The body runs with the submitting thread's state, captured here, since a pool thread outlives
+    // the attempt that used it.
     val threadLocals = SQLExecution.captureThreadLocals(spark)
-    // Spark Connect installs a session's classloader on its thread, and data source lookup uses it,
-    // so the worker takes the submitting thread's classloader for the body as well.
-    val classLoader = Thread.currentThread().getContextClassLoader
-    // The session's managed job tags are an inheritable thread-local, which a pool worker keeps
-    // from the thread that created it. runWith applies them, so the worker takes the submitter's
-    // copy.
-    val managedTags = spark.managedJobTags.get().toMap
     ec.execute(() => {
-      val worker = Thread.currentThread()
-      val previousTags = spark.managedJobTags.get()
-      spark.managedJobTags.set(mutable.Map.from(managedTags))
-      try {
-        // runWith resets the worker's state only when its body returns, so the body's error is
-        // caught inside it, and the state is reset when the attempt fails.
-        promise.complete(
-          threadLocals.runWith {
-            val previous = worker.getContextClassLoader
-            worker.setContextClassLoader(classLoader)
-            try {
-              Success(body)
-            } catch {
-              case e @ (_: Error | _: InterruptedException | _: ControlThrowable) =>
-                Failure(new SparkFatalException(e))
-              case e: Throwable => Failure(e)
-            } finally {
-              worker.setContextClassLoader(previous)
-            }
-          })
-      } finally {
-        spark.managedJobTags.set(previousTags)
-      }
+      // runWith resets the worker's state only when its body returns, so the body's error is
+      // caught inside it, and the state is reset when the attempt fails. runWith stays, since the
+      // job artifact state is a plain thread-local that new threads do not inherit.
+      promise.complete(
+        threadLocals.runWith(
+          try Success(body)
+          catch {
+            case e @ (_: Error | _: InterruptedException | _: ControlThrowable) =>
+              Failure(new SparkFatalException(e))
+            case e: Throwable => Failure(e)
+          }))
     })
     promise.future
   }
@@ -322,7 +295,7 @@ class StreamingTableWrite(
     val trigger: Trigger,
     val destination: Table,
     val sqlConf: Map[String, String]
-) extends StreamingFlowExecution {
+)(implicit val executionContext: ExecutionContext) extends StreamingFlowExecution {
 
   override def getOrigin: QueryOrigin = flow.origin
 
@@ -347,7 +320,7 @@ class BatchTableWrite(
     val destination: Table,
     val updateContext: PipelineUpdateContext,
     val sqlConf: Map[String, String]
-) extends FlowExecution {
+)(implicit val executionContext: ExecutionContext) extends FlowExecution {
 
   override final def isStreaming: Boolean = false
   override def getOrigin: QueryOrigin = flow.origin
@@ -437,7 +410,7 @@ class SinkWrite(
   val trigger: Trigger,
   val destination: Sink,
   val sqlConf: Map[String, String]
-) extends StreamingFlowExecution {
+)(implicit val executionContext: ExecutionContext) extends StreamingFlowExecution {
 
   override def getOrigin: QueryOrigin = flow.origin
 
@@ -467,7 +440,7 @@ class Scd1MergeStreamingWrite(
     val trigger: Trigger,
     val destination: Table,
     val sqlConf: Map[String, String]
-) extends StreamingFlowExecution {
+)(implicit val executionContext: ExecutionContext) extends StreamingFlowExecution {
 
   override def getOrigin: QueryOrigin = flow.origin
 
@@ -512,7 +485,7 @@ class Scd2MergeStreamingWrite(
     val trigger: Trigger,
     val destination: Table,
     val sqlConf: Map[String, String]
-) extends StreamingFlowExecution {
+)(implicit val executionContext: ExecutionContext) extends StreamingFlowExecution {
 
   override def getOrigin: QueryOrigin = flow.origin
 

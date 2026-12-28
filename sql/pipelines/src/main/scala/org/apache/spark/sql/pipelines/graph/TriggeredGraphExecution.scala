@@ -152,6 +152,8 @@ class TriggeredGraphExecution(
             throw e
         } finally {
           TriggeredGraphExecution.super.stop()
+          // The run has reported, so its pool can end. A flow that failed to stop keeps its thread.
+          flowExecutionPool.shutdown()
         }
       }
     }
@@ -182,6 +184,7 @@ class TriggeredGraphExecution(
     try thread.start() catch {
       case e: Throwable =>
         super.stop()
+        flowExecutionPool.shutdown()
         throw e
     }
   }
