@@ -38,7 +38,7 @@ class StreamListener(
     val stream = spark.streams.get(event.id)
     val flow = getFlowFromStreamName(stream.name)
     // A flow whose final event is decided has ended, so it reports no later progress.
-    if (!finalEventDecided(flow.identifier)) env.flowProgressEventLogger.recordRunning(flow)
+    env.flowProgressEventLogger.recordRunningUnlessFinal(flow, finalEventDecided(flow.identifier))
   }
 
   override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent): Unit = {}

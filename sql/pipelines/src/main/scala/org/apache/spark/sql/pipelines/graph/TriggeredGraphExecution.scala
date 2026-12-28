@@ -177,6 +177,9 @@ class TriggeredGraphExecution(
     topologicalExecutionThread = Some(thread)
     // The listener is registered only once the control thread that removes it is about to start.
     super.start()
+    // A caller's interrupt that lands before the control thread starts is a stop, as it is at a
+    // stage boundary.
+    if (Thread.currentThread().isInterrupted) requestStop()
     try thread.start() catch {
       case e: Throwable =>
         super.stop()
@@ -301,6 +304,9 @@ class TriggeredGraphExecution(
           // A failure to start is the flow's failure, recorded here once, at ERROR even when a
           // retry follows. An interrupt or a fatal error is recorded likewise and fails the run.
           case ex: Throwable =>
+            // A query that started before this failure must not report RUNNING after its FAILED,
+            // so the attempt's final event is decided first.
+            flowExecutions.get(flowIdentifier).foreach(_.markFinalEventDecided())
             recordFailed(flowIdentifier, ex, failedToStart = true)
             if (Utils.isFatalError(ex) || PipelineExecution.isInterruptType(ex)) throw ex
         }

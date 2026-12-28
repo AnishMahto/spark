@@ -21,12 +21,13 @@ import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, 
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeoutException, TimeUnit}
-import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
 import scala.util.Try
 
+import com.google.common.util.concurrent.Uninterruptibles
 import org.apache.hadoop.fs.RawLocalFileSystem
 import org.apache.logging.log4j.Level
 import org.mockito.Mockito
@@ -843,6 +844,53 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
     // A stop once the run has ended, as when its session is closed later, does not fail.
     graphExecution.stop()
+  }
+
+  test("a flow whose query stop outlasts its termination timeout reports FailureStoppingFlow") {
+    // The query thread holds in the source's offset read, which ignores interrupts, so the
+    // flow's stop waits past its termination timeout.
+    resetGate()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "held_stream",
+        query = Option(dfFlowFunc(spark.readStream
+          .format(classOf[UninterruptibleOffsetSourceProvider].getName)
+          .load())))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason)
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "1000") {
+      try {
+        graphExecution.start()
+        assert(
+          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+          "The stream never started.")
+        // The stop is requested and awaited without the run's own stop timeout, which is the
+        // same as the flow's and would race with the report.
+        graphExecution.requestStop()
+        graphExecution.awaitCompletion()
+        val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier("held_stream")))
+        assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
+        assert(
+          graphExecution.getRunTerminationReason == expected,
+          s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
+        // The stop that failed records the flow's FAILED event while the query stop is held.
+        val statuses = progressOf(updateContext, "held_stream")
+        assert(statuses.contains(FlowStatus.FAILED), s"The held flow's statuses: $statuses.")
+        val levels = failureLevels(updateContext, "held_stream")
+        assert(levels == Seq(EventLevel.ERROR), s"The held flow's FAILED levels: $levels.")
+      } finally {
+        releaseGate()
+      }
+    }
+    // The query ends once its held read returns.
+    eventually(timeout(Span(60, Seconds))) {
+      assert(spark.streams.active.isEmpty, s"Streams are active: ${spark.streams.active.toSeq}")
+    }
   }
 
   test("a stream's attempt does not end while its query's awaitTermination has not returned") {
@@ -2493,6 +2541,46 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(spark.streams.active.isEmpty, "A stream started.")
   }
 
+  test("an interrupt of the caller that lands as a run starts ends the run as CANCELED") {
+    // The interrupt lands when the flow is queued, after the run's graph is published and before
+    // its control thread starts. The run ends as a stop before any flow starts.
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView("queued_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
+    }
+    val interruptOnQueued = new AtomicBoolean(true)
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override def flowProgressEventLogger: FlowProgressEventLogger = {
+        new FlowProgressEventLogger(eventCallback = { event =>
+          val queued = event.details == FlowProgress(FlowStatus.QUEUED)
+          if (queued && interruptOnQueued.getAndSet(false)) Thread.currentThread().interrupt()
+          eventCallback(event)
+        })
+      }
+    }
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason)
+    // The start runs on its own thread, so the interrupt is the starter's alone.
+    val (starter, starterError) = runInThread(graphExecution.start())
+    starter.join(60 * 1000)
+    assert(!starter.isAlive, "The start did not return.")
+    assert(starterError.get == null, s"The start threw ${starterError.get}.")
+    assert(!interruptOnQueued.get, "The flow was never queued, so the interrupt was not raised.")
+    graphExecution.awaitCompletion()
+    val expected = RunCanceled()
+    assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
+    assert(
+      graphExecution.getRunTerminationReason == expected,
+      s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
+    val statuses = progressOf(updateContext, "queued_mv")
+    assert(!statuses.contains(FlowStatus.STARTING), s"The flow started: $statuses.")
+  }
+
   test("a setup step the caller's interrupt cuts short ends the run as CANCELED") {
     // Flows are resolved on other threads, so the step interrupts the caller, as an interrupt of
     // the caller during setup does.
@@ -3299,3 +3387,43 @@ object FatalOffsetSourceProvider {
   val schema: StructType = StructType(Seq(StructField("value", LongType)))
 }
 // scalastyle:on throwerror
+
+/**
+ * A V1 stream source whose offset read, which runs on the query thread, reports that it has
+ * started, then holds until the gate is released. The hold ignores interrupts, as a stop's
+ * interrupt does not end it.
+ */
+class UninterruptibleOffsetSourceProvider extends StreamSourceProvider {
+  override def sourceSchema(
+      sqlContext: SQLContext,
+      schema: Option[StructType],
+      providerName: String,
+      parameters: Map[String, String]): (String, StructType) =
+    (providerName, FatalOffsetSourceProvider.schema)
+
+  override def createSource(
+      sqlContext: SQLContext,
+      metadataPath: String,
+      schema: Option[StructType],
+      providerName: String,
+      parameters: Map[String, String]): Source = new UninterruptibleOffsetSource
+}
+
+private class UninterruptibleOffsetSource extends Source {
+  override def schema: StructType = FatalOffsetSourceProvider.schema
+
+  override def getOffset: Option[Offset] = {
+    PipelineRunStopSuite.entered.countDown()
+    Uninterruptibles.awaitUninterruptibly(PipelineRunStopSuite.gate, 2, TimeUnit.MINUTES)
+    None
+  }
+
+  override def stop(): Unit = {}
+
+  override def getBatch(start: Option[Offset], end: Offset): DataFrame =
+    throw new UnsupportedOperationException("The offset read returns no offset to read.")
+
+  override def deserializeOffset(
+      json: String): org.apache.spark.sql.connector.read.streaming.Offset =
+    throw new UnsupportedOperationException("No offset is read back.")
+}
