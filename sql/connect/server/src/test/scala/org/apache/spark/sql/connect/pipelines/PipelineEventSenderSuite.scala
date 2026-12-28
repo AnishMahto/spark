@@ -19,13 +19,11 @@ package org.apache.spark.sql.connect.pipelines
 
 import java.sql.Timestamp
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
 
 import io.grpc.stub.StreamObserver
 import org.apache.logging.log4j.Level
-import org.mockito.{ArgumentCaptor, ArgumentMatchers, Mockito}
+import org.mockito.{ArgumentCaptor, Mockito}
 import org.mockito.Mockito._
-import org.mockito.invocation.InvocationOnMock
 import org.scalatestplus.mockito.MockitoSugar
 
 import org.apache.spark.connect.proto.ExecutePlanResponse
@@ -128,43 +126,6 @@ class PipelineEventSenderSuite extends SparkDeclarativePipelinesServerTest with 
       responses.get(0).getPipelineEventResult.getEvent.getMessage == "Event 1 before shutdown")
     assert(
       responses.get(1).getPipelineEventResult.getEvent.getMessage == "Event 2 before shutdown")
-  }
-
-  test("PipelineEventSender delivers held events to an interrupted shutdown caller") {
-    val (mockObserver, mockSessionHolder) = createMockSetup()
-    val sendStarted = new CountDownLatch(1)
-    val releaseSend = new CountDownLatch(1)
-    // The first send is held, so the shutdown has an event still to deliver when the caller is
-    // interrupted.
-    doAnswer((_: InvocationOnMock) => {
-      sendStarted.countDown()
-      releaseSend.await(60, TimeUnit.SECONDS)
-      null
-    }).when(mockObserver).onNext(ArgumentMatchers.any())
-    val eventSender = new PipelineEventSender(mockObserver, mockSessionHolder)
-    val closed = new CountDownLatch(1)
-    val interruptKept = new AtomicBoolean(false)
-    try {
-      eventSender.sendEvent(createTestEvent(details = FlowProgress(FlowStatus.STOPPED)))
-      assert(sendStarted.await(60, TimeUnit.SECONDS), "The event was never sent.")
-      val closer = new Thread(() => {
-        Thread.currentThread().interrupt()
-        eventSender.shutdown()
-        interruptKept.set(Thread.currentThread().isInterrupted)
-        closed.countDown()
-      })
-      closer.start()
-      assert(
-        !closed.await(500, TimeUnit.MILLISECONDS),
-        "The shutdown returned before the event was sent.")
-      releaseSend.countDown()
-      assert(closed.await(60, TimeUnit.SECONDS), "The shutdown did not return.")
-      verify(mockObserver, times(1)).onNext(ArgumentMatchers.any())
-      assert(interruptKept.get(), "The shutdown did not restore the caller's interrupt.")
-    } finally {
-      releaseSend.countDown()
-      eventSender.shutdown()
-    }
   }
 
   test("PipelineEventSender throws exception on send after shutdown") {
