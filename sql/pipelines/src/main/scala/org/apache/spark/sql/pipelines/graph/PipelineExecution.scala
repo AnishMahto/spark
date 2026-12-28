@@ -275,11 +275,13 @@ class PipelineExecution(context: PipelineUpdateContext) {
     } else {
       // The boundary without a stop check runs its body with a pending interrupt cleared, so that a
       // reset which returns with the interrupt set does not cut the setup short. The interrupt is
-      // restored after the body. A body that throws while a stop is pending, or while the interrupt
-      // was, ends the run as CANCELED. The next stage's stop check honors a stop otherwise.
+      // restored after the body. A body that throws a non-fatal error while a stop is pending, or
+      // while the interrupt was, ends the run as CANCELED. A fatal error propagates to the run's
+      // FAILED report. The next stage's stop check honors a stop otherwise.
       val deferred = !check && Thread.interrupted()
       try Some(body) catch {
-        case e: Throwable if deferred || stopRequested || interruptedBy(e) =>
+        case e: Throwable
+            if !Utils.isFatalError(e) && (deferred || stopRequested || interruptedBy(e)) =>
           // The caller's interrupt, if it caused the failure, stays with the caller.
           if (interruptedBy(e)) Thread.currentThread().interrupt()
           cancel()
