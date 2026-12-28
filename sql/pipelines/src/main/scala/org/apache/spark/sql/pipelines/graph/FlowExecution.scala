@@ -91,8 +91,7 @@ trait FlowExecution {
    * Returns true if and only if this `FlowExecution` has been completed with either success or an
    * exception. For a stream, that is when its query has terminated, which Spark signals after the
    * query's teardown, so a retry never starts while the query still holds its name or checkpoint.
-   * It reads the attempt's own future, not the status future, which the scheduler reads for the
-   * outcome.
+   * Like `exception`, it reads the attempt's own future, not the status mapping of that future.
    */
   def isCompleted: Boolean = _attempt.exists(_.isCompleted)
 
