@@ -2720,8 +2720,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     // Retries are enabled, so the test fails if the fatal error is retried. The query thread
     // raises the error on the driver, as its offset read does.
     // scalastyle:off throwerror
-    FatalOffsetSourceProvider.offsetError =
-      Some(new InternalError("The source cannot read its offset."))
+    val fatal = new InternalError("The source cannot read its offset.")
+    FatalOffsetSourceProvider.offsetError = Some(fatal)
     // scalastyle:on throwerror
     val graphExecution = new TriggeredGraphExecution(
       graph,
@@ -2740,6 +2740,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           reported.await(60, TimeUnit.SECONDS),
           "The run did not report after its stream's query thread raised a fatal error.")
         assert(terminal.exists(_.terminalState == RunState.FAILED), s"The run reported $terminal.")
+        assert(
+          terminal.flatMap(_.cause).contains(fatal),
+          s"The run's cause was ${terminal.flatMap(_.cause)}, not the fatal error.")
         val levels = failureLevels(updateContext, "fatal_stream")
         assert(levels == Seq(EventLevel.ERROR), s"The stream's FAILED levels: $levels")
         val statuses = progressOf(updateContext, "fatal_stream")
@@ -2885,7 +2888,12 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       graphExecution.start()
       graphExecution.awaitCompletion()
     }
-    assert(terminalReasons == Seq(UnexpectedRunFailure()), s"The run reported $terminalReasons.")
+    // The run names the flow whose failure the scheduling thread ends with, as the normal end does.
+    terminalReasons match {
+      case Seq(QueryExecutionFailure(flowName, _, _)) =>
+        assert(flowName.endsWith("b_failing_mv"), s"The run named $flowName.")
+      case other => fail(s"The run reported $other.")
+    }
     val skipMessages = updateContext.eventBuffer.getEvents
       .filter(_.details == FlowProgress(FlowStatus.SKIPPED))
       .map(_.message)
@@ -3263,6 +3271,64 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     if (PipelineRunStopSuite.failTasks) throw new IllegalStateException("The task fails.")
     true
   })
+
+  test("a fatal error at a stream's startup is not retried, and its cause reaches the run") {
+    val input = newStreamingInput()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable("fatal_startup_stream", query = Option(dfFlowFunc(input.toDF())))
+      // Reads the failed stream, so it is skipped for the upstream failure.
+      registerMaterializedView(
+        "fatal_startup_reader",
+        query = sqlFlowFunc(spark, "SELECT * FROM fatal_startup_stream"))
+    }
+    // scalastyle:off throwerror
+    val fatal = new InternalError("The streaming flow cannot start.")
+    // scalastyle:on throwerror
+    @volatile var startFailed = false
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        // Recording the start is inside the planning of the start, so this fails the start once.
+        if (event.details == FlowProgress(FlowStatus.STARTING) && !startFailed) {
+          startFailed = true
+          // scalastyle:off throwerror
+          throw fatal
+          // scalastyle:on throwerror
+        }
+      }
+    }
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    withSQLConf(
+        SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
+        SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
+        SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
+      val graphExecution = new TriggeredGraphExecution(
+        initializeGraph(updateContext),
+        updateContext,
+        onCompletion = reason => terminalReasons = terminalReasons :+ reason)
+      graphExecution.start()
+      graphExecution.awaitCompletion()
+    }
+    assert(
+      terminalReasons.size == 1 && terminalReasons.head.terminalState == RunState.FAILED,
+      s"The run reported $terminalReasons.")
+    assert(
+      terminalReasons.head.cause.contains(fatal),
+      s"The run's cause was ${terminalReasons.head.cause}, not the fatal error.")
+    val levels = failureLevels(updateContext, "fatal_startup_stream")
+    assert(levels == Seq(EventLevel.ERROR), s"The stream's FAILED levels: $levels")
+    val statuses = progressOf(updateContext, "fatal_startup_stream")
+    assert(
+      statuses.count(_ == FlowStatus.STARTING) == 1,
+      s"The stream was started again after a fatal error: $statuses.")
+    val readerSkips = skipMessages(updateContext, "fatal_startup_reader")
+    assert(
+      readerSkips.exists(_.contains("SKIPPED due to upstream failure")),
+      s"The reader's SKIPPED messages: $readerSkips")
+  }
 
   test("a streaming retry records RUNNING for the attempt whose query starts") {
     val input = newStreamingInput()

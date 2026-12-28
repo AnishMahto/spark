@@ -146,7 +146,7 @@ class TriggeredGraphExecution(
             // A fatal error from the wind-down has reported the run already. Winding down again
             // would find no running flows and clear the flows that failed to stop.
             if (reportedOutcome.isEmpty) {
-              windDownAndReport(if (stopRequested) RunCanceled() else UnexpectedRunFailure())
+              windDownAndReport(if (stopRequested) RunCanceled() else failureRunReason)
             }
             throw e
         } finally {
@@ -236,8 +236,7 @@ class TriggeredGraphExecution(
         }
       }
 
-      // Log info on if we're leaking Semaphore permits. Synchronize here so we don't double-count
-      // or mis-count because a batch flow is finishing asynchronously.
+      // Log info on if we're leaking Semaphore permits.
       val (runningFlows, availablePermits) = concurrencyLimit.synchronized {
         (flowsWithState(StreamState.RUNNING).size, concurrencyLimit.availablePermits)
       }
@@ -596,6 +595,17 @@ class TriggeredGraphExecution(
     }
   }
 
+  /**
+   * The run's reason when it ends without a stop: the failure of a flow that stops the run, or an
+   * unexpected failure when no flow has one. A fatal error that a flow raised is one of them, so
+   * the scheduling thread's catch uses it as well.
+   */
+  private def failureRunReason: RunTerminationReason = {
+    TriggeredGraphExecution
+      .chooseRunTerminationReason(failureTracker.iterator)
+      .getOrElse(UnexpectedRunFailure())
+  }
+
   override def getRunTerminationReason: RunTerminationReason = {
     if (reportedOutcome.nonEmpty) {
       return reportedOutcome.get
@@ -606,9 +616,7 @@ class TriggeredGraphExecution(
       return RunCompletion()
     }
 
-    TriggeredGraphExecution
-      .chooseRunTerminationReason(failureTracker.iterator)
-      .getOrElse(UnexpectedRunFailure())
+    failureRunReason
   }
 }
 
