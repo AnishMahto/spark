@@ -1321,6 +1321,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(
       statuses.dropWhile(_ != FlowStatus.RUNNING) == Seq(FlowStatus.RUNNING, FlowStatus.STOPPED),
       s"The flow's events were $statuses.")
+    assertFinalEvents(progressAtTerminal(updateContext, "running_mv"), statuses)
   }
 
   test("a stop whose flow fails with an error that is not fatal reports FailureStoppingFlow") {
@@ -2734,11 +2735,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val fatal = new InternalError("The source cannot read its offset.")
     FatalOffsetSourceProvider.offsetError = Some(fatal)
     // scalastyle:on throwerror
+    @volatile var statusesAtReport: Seq[FlowStatus] = Nil
     val graphExecution = new TriggeredGraphExecution(
       graph,
       updateContext,
       onCompletion = reason => {
         terminal = Some(reason)
+        statusesAtReport = progressOf(updateContext, "fatal_stream")
         reported.countDown()
       })
     withSQLConf(
@@ -2757,6 +2760,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         val levels = failureLevels(updateContext, "fatal_stream")
         assert(levels == Seq(EventLevel.ERROR), s"The stream's FAILED levels: $levels")
         val statuses = progressOf(updateContext, "fatal_stream")
+        assertFinalEvents(statusesAtReport, statuses)
         assert(
           statuses.count(_ == FlowStatus.STARTING) == 1,
           s"The stream was started again after a fatal error: $statuses.")
@@ -2796,11 +2800,16 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
     val stopsEntered = new CountDownLatch(flowCount)
     val releaseStops = new CountDownLatch(1)
+    @volatile var statusesAtReport: Map[String, Seq[FlowStatus]] = Map.empty
     withSQLConf(SQLConf.PIPELINES_MAX_CONCURRENT_FLOWS.key -> (flowCount + 3).toString) {
       val graphExecution = new TriggeredGraphExecution(
         initializeGraph(updateContext),
         updateContext,
-        onCompletion = _ => ()) {
+        onCompletion = _ => {
+          statusesAtReport = (1 to flowCount).map { i =>
+            s"blocked_stream_$i" -> progressOf(updateContext, s"blocked_stream_$i")
+          }.toMap
+        }) {
         override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
           val execution = streamWriteOf(
             updateContext,
@@ -2828,6 +2837,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         (1 to flowCount).foreach { i =>
           val statuses = progressOf(updateContext, s"blocked_stream_$i")
           assert(statuses.last == FlowStatus.STOPPED, s"Flow $i recorded $statuses.")
+          assertFinalEvents(statusesAtReport(s"blocked_stream_$i"), statuses)
         }
       } finally {
         releaseStops.countDown()
