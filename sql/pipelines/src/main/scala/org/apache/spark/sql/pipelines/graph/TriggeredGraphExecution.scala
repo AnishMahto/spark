@@ -160,28 +160,30 @@ class TriggeredGraphExecution(
   }
 
   override def start(): Unit = {
-    // If tablesToUpdate is empty, queue all flows; Otherwise, queue flows for which the
-    // destination tables are specified in tablesToUpdate.
-    env.refreshFlows
-      .filter(graphForExecution.materializedFlows)
-      .foreach { f =>
-        env.flowProgressEventLogger.recordQueued(f)
-        pipelineState.put(f.identifier, StreamState.QUEUED)
-      }
-    env.refreshFlows
-      .filterNot(graphForExecution.materializedFlows)
-      .foreach { f =>
-        env.flowProgressEventLogger.recordExcluded(f)
-        pipelineState.put(f.identifier, StreamState.EXCLUDED)
-      }
-    val thread = buildTopologicalExecutionThread()
-    topologicalExecutionThread = Some(thread)
-    // The listener is registered only once the control thread that removes it is about to start.
+    // Registers the listener before any flow is queued, so a failed registration queues no flow.
     super.start()
-    // A caller's interrupt that lands before the control thread starts is a stop, as it is at a
-    // stage boundary.
-    if (Thread.currentThread().isInterrupted) stop()
-    try thread.start() catch {
+    try {
+      // If tablesToUpdate is empty, queue all flows; Otherwise, queue flows for which the
+      // destination tables are specified in tablesToUpdate.
+      env.refreshFlows
+        .filter(graphForExecution.materializedFlows)
+        .foreach { f =>
+          env.flowProgressEventLogger.recordQueued(f)
+          pipelineState.put(f.identifier, StreamState.QUEUED)
+        }
+      env.refreshFlows
+        .filterNot(graphForExecution.materializedFlows)
+        .foreach { f =>
+          env.flowProgressEventLogger.recordExcluded(f)
+          pipelineState.put(f.identifier, StreamState.EXCLUDED)
+        }
+      val thread = buildTopologicalExecutionThread()
+      topologicalExecutionThread = Some(thread)
+      // A caller's interrupt that lands before the control thread starts is a stop, as it is at a
+      // stage boundary.
+      if (Thread.currentThread().isInterrupted) stop()
+      thread.start()
+    } catch {
       case e: Throwable =>
         super.stop()
         flowExecutionPool.shutdown()
