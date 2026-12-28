@@ -67,8 +67,8 @@ abstract class GraphExecution(
 
     env.flowProgressEventLogger.recordStart(flowExecution)
 
-    // Registered before the attempt starts, so the stream listener's gate follows the attempt
-    // whose query starts, including the attempt that retries a failed flow.
+    // Registered before the attempt starts, so a stop that reaches the flow as it starts finds its
+    // execution and stops it.
     flowExecutions.put(flow.identifier, flowExecution)
     flowExecution.executeAsync()
     Option(flowExecution)

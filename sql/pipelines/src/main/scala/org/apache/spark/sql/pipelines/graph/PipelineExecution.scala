@@ -308,12 +308,13 @@ class PipelineExecution(context: PipelineUpdateContext) {
 
   /**
    * Whether a step failed because the caller was interrupted. Only the caller's thread counts: its
-   * interrupt flag is set, or the step threw an interrupt itself. A failure that a resolution
-   * thread reports, which can wrap an interrupt, is not the caller's, and only the flag can make
-   * it so.
+   * interrupt flag is set, or the step threw an `InterruptedException`, which clears the flag. Any
+   * other interrupt-type error, such as an I/O client's, is not evidence, since it can report an
+   * interrupt that is not the caller's. A failure that a resolution thread reports, which can wrap
+   * an interrupt, is not the caller's either, and only the flag can make it so.
    */
   private def interruptedBy(e: Throwable): Boolean =
-    Thread.currentThread().isInterrupted || isInterruptType(e)
+    Thread.currentThread().isInterrupted || e.isInstanceOf[InterruptedException]
 
   /** Ends the run as CANCELED on this thread, and raises any failure of its callback. */
   private def cancel(): Unit = {

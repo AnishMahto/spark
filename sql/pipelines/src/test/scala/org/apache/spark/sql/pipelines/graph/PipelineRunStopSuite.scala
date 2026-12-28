@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.pipelines.graph
 
-import java.io.IOException
+import java.io.{InterruptedIOException, IOException}
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
@@ -75,6 +75,9 @@ object PipelineRunStopSuite {
   /** When set, deletes outside checkpoint directories fail, as a table truncation's would. */
   @volatile var failTableDeletes: Boolean = false
 
+  /** When set, creating a checkpoint directory fails with an interrupt-type I/O error. */
+  @volatile var failCheckpointMkdirsWithInterruptedIO: Boolean = false
+
   /** Raises the interrupt once the first checkpoint directory of the reset has been created. */
   def afterMkdirs(path: String): Unit = {
     if (interruptCheckpointMkdirs && path.contains("_checkpoints")) {
@@ -97,6 +100,10 @@ object PipelineRunStopSuite {
 /** A local file system whose checkpoint directories a test can hold. */
 class HoldingLocalFileSystem extends RawLocalFileSystem {
   override def mkdirs(f: org.apache.hadoop.fs.Path): Boolean = {
+    val checkpointFailure = PipelineRunStopSuite.failCheckpointMkdirsWithInterruptedIO
+    if (checkpointFailure && f.toString.contains("_checkpoints")) {
+      throw new InterruptedIOException("The checkpoint directory's I/O was interrupted.")
+    }
     PipelineRunStopSuite.onMkdirs(f.toString)
     val created = super.mkdirs(f)
     PipelineRunStopSuite.afterMkdirs(f.toString)
@@ -2686,6 +2693,44 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
     val statuses = progressOf(updateContext, "queued_mv")
     assert(!statuses.contains(FlowStatus.STARTING), s"The flow started: $statuses.")
+  }
+
+  test("a checkpoint reset's interrupt-type I/O error, with no caller interrupt, fails the run") {
+    resetGate()
+    releaseGate()
+    val input = newStreamingInput()
+    def pipeline: DataflowGraph = streamingPipeline(input, "held_stream").toDataflowGraph
+    val root = Files.createTempDirectory("reset-io-interrupt-checkpoints").toFile.getCanonicalPath
+    val tableName = fullyQualifiedIdentifier("held_stream").quotedString
+    spark.conf.set("fs.file.impl", classOf[HoldingLocalFileSystem].getName)
+    spark.conf.set("fs.file.impl.disable.cache", "true")
+    try {
+      // A first run that completes, so that the full refresh has a checkpoint to roll.
+      val firstRun = TestPipelineUpdateContext(spark, pipeline, root)
+      firstRun.pipelineExecution.runPipeline()
+      assert(runStates(firstRun) == Seq(RunState.COMPLETED))
+      assert(spark.table(tableName).count() > 0L, "The first run wrote no rows.")
+
+      // The reset's checkpoint directory fails with an I/O error that reports an interrupt, and
+      // nothing interrupts the caller, so the error is an ordinary failure, not an interrupt.
+      PipelineRunStopSuite.failCheckpointMkdirsWithInterruptedIO = true
+      val fullRefresh = TestPipelineUpdateContext(
+        spark, pipeline, root, fullRefreshTables = AllTables)
+      fullRefresh.pipelineExecution.runPipeline()
+      assert(
+        runStates(fullRefresh) == Seq(RunState.FAILED),
+        s"The reset's I/O error reported ${runStates(fullRefresh)}.")
+      assert(!Thread.currentThread().isInterrupted, "The reset's I/O error interrupted the caller.")
+      assert(spark.table(tableName).count() > 0L, "The failed reset truncated the table.")
+      val started = flowStatuses(fullRefresh).filter { status =>
+        status == FlowStatus.STARTING || status == FlowStatus.RUNNING
+      }
+      assert(started.isEmpty, s"A flow started: $started")
+    } finally {
+      PipelineRunStopSuite.failCheckpointMkdirsWithInterruptedIO = false
+      spark.conf.unset("fs.file.impl")
+      spark.conf.unset("fs.file.impl.disable.cache")
+    }
   }
 
   test("a setup step the caller's interrupt cuts short ends the run as CANCELED") {
