@@ -104,7 +104,6 @@ class TriggeredGraphExecution(
   private def reportTerminalOutcome(reason: RunTerminationReason): Unit = {
     if (reportedOutcome.isEmpty) {
       reportedOutcome = Some(reason)
-      Thread.interrupted() // An interrupt is not a stop, and must not reach the callback.
       onCompletion(reason)
     }
   }
@@ -315,12 +314,7 @@ class TriggeredGraphExecution(
       }
 
       // Wait for the configured polling interval to avoid busy-waiting and holding one CPU core.
-      // An interrupt of this thread is not a stop, so the wait ignores it.
-      Uninterruptibles.awaitUninterruptibly(
-        stopSignal,
-        env.spark.sessionState.conf.streamStatePollingInterval,
-        TimeUnit.SECONDS)
-      Thread.interrupted()
+      stopSignal.await(env.spark.sessionState.conf.streamStatePollingInterval, TimeUnit.SECONDS)
     }
     // The loop exits only when a stop was requested or every flow is done.
     if (stopRequested) {

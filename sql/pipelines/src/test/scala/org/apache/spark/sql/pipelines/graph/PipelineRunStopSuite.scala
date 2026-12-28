@@ -304,15 +304,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   /**
-   * Waits up to `millis` for the condition, without failing. Used only to give a run that returns
-   * too early the time to do so, where the code under test never lets the condition hold.
-   */
-  private def awaitConditionFor(millis: Long)(condition: => Boolean): Unit = {
-    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis)
-    while (!condition && System.nanoTime() < deadline) Thread.sleep(10)
-  }
-
-  /**
    * Requests the stop of a run, then waits until the run has reported a terminal state. A stop does
    * not wait for the run, so a test that needs the run to have stopped waits through this.
    */
@@ -459,99 +450,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       terminalReasons == Seq(RunCompletion()),
       s"The run reported $terminalReasons instead of exactly one completion."
     )
-  }
-
-  test("an interrupt of the control thread is not a stop, and the run keeps running") {
-    resetGate()
-    val input = newStreamingInput()
-    val updateContext = TestPipelineUpdateContext(
-      spark,
-      streamingPipeline(input, "blocked_stream").toDataflowGraph,
-      storageRoot)
-    @volatile var controlThread: Thread = null
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    @volatile var streamsActiveAtReport = true
-    val graphExecution = new TriggeredGraphExecution(
-      initializeGraph(updateContext),
-      updateContext,
-      onCompletion = reason => {
-        streamsActiveAtReport = spark.streams.active.nonEmpty
-        terminalReasons = terminalReasons :+ reason
-      }) {
-      override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
-        controlThread = Thread.currentThread()
-        super.planAndStartFlow(flow)
-      }
-    }
-    graphExecution.start()
-    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
-
-    // The control thread ignores its interrupt, so the run goes on until it is stopped.
-    controlThread.interrupt()
-    graphExecution.stop()
-
-    assert(
-      terminalReasons == Seq(RunCanceled()),
-      s"The run reported $terminalReasons instead of exactly one cancellation."
-    )
-    assert(!streamsActiveAtReport, "The run reported while its stream was active.")
-  }
-
-  test("an interrupt of the control thread during a stop does not cut the flows' stops short") {
-    resetGate()
-    val input = newStreamingInput()
-    val updateContext = TestPipelineUpdateContext(
-      spark,
-      streamingPipeline(input, "slow_stream").toDataflowGraph,
-      storageRoot)
-    val stopEntered = new CountDownLatch(1)
-    val releaseStop = new CountDownLatch(1)
-    @volatile var controlThread: Thread = null
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    @volatile var streamsActiveAtReport = true
-    val graphExecution = new TriggeredGraphExecution(
-      initializeGraph(updateContext),
-      updateContext,
-      onCompletion = reason => {
-        streamsActiveAtReport = spark.streams.active.nonEmpty
-        terminalReasons = terminalReasons :+ reason
-      }) {
-      override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
-        controlThread = Thread.currentThread()
-        super.planAndStartFlow(flow)
-      }
-      override def stopFlow(pf: FlowExecution): Unit = {
-        stopEntered.countDown()
-        // Held until the control thread, which waits for this stop, has been interrupted.
-        var released = false
-        while (!released) {
-          try released = releaseStop.await(60, TimeUnit.SECONDS)
-          catch { case _: InterruptedException => }
-        }
-        super.stopFlow(pf)
-      }
-    }
-    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "30000") {
-      graphExecution.start()
-      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
-      val (stopper, stopError) = runInThread(graphExecution.stop())
-      try {
-        assert(stopEntered.await(60, TimeUnit.SECONDS), "The flow's stop was never entered.")
-        awaitCondition("The control thread never waited for the flow's stop.") {
-          controlThread.getState == Thread.State.WAITING
-        }
-        controlThread.interrupt()
-        // Gives a control thread that the interrupt ends the time to report.
-        awaitConditionFor(1000)(!controlThread.isAlive)
-      } finally {
-        releaseStop.countDown()
-        stopper.join(60 * 1000)
-      }
-      assert(stopError.get() == null, s"The stop failed: ${stopError.get()}")
-      assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
-      assert(!streamsActiveAtReport, "The run reported while its stream was active.")
-      assert(spark.streams.active.isEmpty, s"Streams are active: ${spark.streams.active.toSeq}")
-    }
   }
 
   test("a terminal callback that throws is not called again") {
