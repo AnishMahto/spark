@@ -21,6 +21,7 @@ import java.util.UUID
 import java.util.concurrent.{CancellationException, ThreadPoolExecutor, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
+import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
 import scala.util.{Failure, Success}
@@ -221,24 +222,34 @@ object FlowExecution {
     // Spark Connect installs a session's classloader on its thread, and data source lookup uses it,
     // so the worker takes the submitting thread's classloader for the body as well.
     val classLoader = Thread.currentThread().getContextClassLoader
+    // The session's managed job tags are an inheritable thread-local, which a pool worker keeps
+    // from the thread that created it. runWith applies them, so the worker takes the submitter's
+    // copy.
+    val managedTags = spark.managedJobTags.get().toMap
     ec.execute(() => {
-      // runWith resets the worker's state only when its body returns, so the body's error is
-      // caught inside it, and the state is reset when the attempt fails.
-      promise.complete(
-        threadLocals.runWith {
-          val worker = Thread.currentThread()
-          val previous = worker.getContextClassLoader
-          worker.setContextClassLoader(classLoader)
-          try {
-            Success(body)
-          } catch {
-            case e @ (_: Error | _: InterruptedException | _: ControlThrowable) =>
-              Failure(new SparkFatalException(e))
-            case e: Throwable => Failure(e)
-          } finally {
-            worker.setContextClassLoader(previous)
-          }
-        })
+      val worker = Thread.currentThread()
+      val previousTags = spark.managedJobTags.get()
+      spark.managedJobTags.set(mutable.Map.from(managedTags))
+      try {
+        // runWith resets the worker's state only when its body returns, so the body's error is
+        // caught inside it, and the state is reset when the attempt fails.
+        promise.complete(
+          threadLocals.runWith {
+            val previous = worker.getContextClassLoader
+            worker.setContextClassLoader(classLoader)
+            try {
+              Success(body)
+            } catch {
+              case e @ (_: Error | _: InterruptedException | _: ControlThrowable) =>
+                Failure(new SparkFatalException(e))
+              case e: Throwable => Failure(e)
+            } finally {
+              worker.setContextClassLoader(previous)
+            }
+          })
+      } finally {
+        spark.managedJobTags.set(previousTags)
+      }
     })
     promise.future
   }
