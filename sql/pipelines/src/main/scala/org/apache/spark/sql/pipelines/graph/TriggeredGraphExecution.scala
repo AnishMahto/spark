@@ -322,12 +322,11 @@ class TriggeredGraphExecution(
         TimeUnit.SECONDS)
       Thread.interrupted()
     }
+    // The loop exits only when a stop was requested or every flow is done.
     if (stopRequested) {
       windDownAndReport(RunCanceled())
-    } else if (allFlowsDone) {
-      reportTerminalOutcome(getRunTerminationReason)
     } else {
-      windDownAndReport(UnexpectedRunFailure())
+      reportTerminalOutcome(getRunTerminationReason)
     }
   }
 
