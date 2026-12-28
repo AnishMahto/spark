@@ -1644,6 +1644,44 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("a stop returns while a flow's stop is still running") {
+    resetGate()
+    val input = newStreamingInput()
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, "held_stop_stream").toDataflowGraph,
+      storageRoot)
+    val stopEntered = new CountDownLatch(1)
+    val releaseStop = new CountDownLatch(1)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+      override def stopFlow(pf: FlowExecution): Unit = {
+        stopEntered.countDown()
+        releaseStop.await(60, TimeUnit.SECONDS)
+        super.stopFlow(pf)
+      }
+    }
+    graphExecution.start()
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+
+    // The stop is requested on its own thread, so a stop that waits would block only that thread.
+    val (stopper, stopError) = runInThread(graphExecution.stop())
+    try {
+      assert(stopEntered.await(60, TimeUnit.SECONDS), "The flow's stop was never entered.")
+      stopper.join(10 * 1000)
+      assert(!stopper.isAlive, "The stop did not return while the flow's stop was held.")
+    } finally {
+      releaseStop.countDown()
+      graphExecution.awaitCompletion()
+      releaseGate()
+    }
+    assert(stopError.get() == null, s"The stop failed: ${stopError.get()}")
+    assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+  }
+
   test("runPipeline returns after a stop once the flows have stopped and the run is CANCELED") {
     resetGate()
     val input = newStreamingInput()
