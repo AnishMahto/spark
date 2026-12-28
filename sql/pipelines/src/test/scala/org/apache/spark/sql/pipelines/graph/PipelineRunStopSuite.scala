@@ -626,7 +626,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     )
   }
 
-  test("stopPipeline returns while the terminal callback runs") {
+  test("stopPipeline waits for the terminal callback to run") {
     resetGate()
     val input = newStreamingInput()
     val pipelineDef = streamingPipeline(input, "blocked_stream")
