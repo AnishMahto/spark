@@ -646,7 +646,8 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
 
   /**
    * Stops all pipeline executions, and removes each one from the cache once the wait for it has
-   * ended.
+   * ended. Only tests call this: a session close stops the cached runs itself, after it disables
+   * registration.
    */
   def removeAllPipelineExecutions(): Unit = {
     stopCachedPipelineExecutions()
