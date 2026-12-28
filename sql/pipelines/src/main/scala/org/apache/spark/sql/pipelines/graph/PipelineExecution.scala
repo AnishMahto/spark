@@ -17,9 +17,6 @@
 
 package org.apache.spark.sql.pipelines.graph
 
-import java.io.InterruptedIOException
-import java.net.SocketTimeoutException
-import java.nio.channels.ClosedByInterruptException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -324,14 +321,4 @@ class PipelineExecution(context: PipelineUpdateContext) extends Logging {
     }
   }
 
-}
-
-object PipelineExecution {
-
-  /** Whether `t` is an interrupt, as raised on the thread that waits or does I/O. */
-  private[graph] def isInterruptType(t: Throwable): Boolean = t match {
-    case _: InterruptedException | _: ClosedByInterruptException => true
-    case io: InterruptedIOException => !io.isInstanceOf[SocketTimeoutException]
-    case _ => false
-  }
 }
