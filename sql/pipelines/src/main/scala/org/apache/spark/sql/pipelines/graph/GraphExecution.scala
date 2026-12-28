@@ -49,10 +49,7 @@ abstract class GraphExecution(
   )
 
   /** Listener to process streaming events and metrics. */
-  private val streamListener = new StreamListener(
-    env,
-    graphForExecution,
-    flowIdentifier => flowExecutions.get(flowIdentifier).exists(_.hasFinalEventDecided))
+  private val streamListener = new StreamListener(env, graphForExecution)
 
   /**
    * Plans the logical `ResolvedFlow` into a `FlowExecution` and then starts executing it.

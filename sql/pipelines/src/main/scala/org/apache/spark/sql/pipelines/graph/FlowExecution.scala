@@ -179,18 +179,6 @@ trait FlowExecution {
 
   /** Whether this `FlowExecution` has been stopped. Set by `FlowExecution.stop()`. */
   protected val stopped: AtomicBoolean = new AtomicBoolean(false)
-
-  /**
-   * Set by the thread that decides this attempt's final event: the scheduling thread, or a
-   * stop worker for a flow it stops.
-   */
-  @volatile private var finalEventDecided = false
-
-  /** Decides this attempt's final event, before that event is recorded. */
-  private[graph] def markFinalEventDecided(): Unit = finalEventDecided = true
-
-  /** Whether the final event of this attempt has been decided. */
-  private[graph] def hasFinalEventDecided: Boolean = finalEventDecided
 }
 
 object FlowExecution {

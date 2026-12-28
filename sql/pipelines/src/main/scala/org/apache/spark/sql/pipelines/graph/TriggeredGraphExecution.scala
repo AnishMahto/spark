@@ -304,9 +304,6 @@ class TriggeredGraphExecution(
           // retry follows. Every throwable is one: an interrupt-type error need not come from an
           // interrupt of this thread, and an interrupt of this thread is unsupported.
           case ex: Throwable =>
-            // A query that started before this failure must not report RUNNING after its FAILED,
-            // so the attempt's final event is decided first.
-            flowExecutions.get(flowIdentifier).foreach(_.markFinalEventDecided())
             recordFailed(flowIdentifier, ex, failedToStart = true)
         }
       }
@@ -335,11 +332,10 @@ class TriggeredGraphExecution(
 
   /**
    * Records the final event of a flow attempt whose execution has ended. Only the scheduling thread
-   * records such a final event, so a stop that comes later finds the attempt decided.
+   * records such a final event.
    */
   private def recordEnded(flowIdentifier: TableIdentifier): Unit = {
     val execution = flowExecutions(flowIdentifier)
-    execution.markFinalEventDecided()
     execution.exception match {
       case None => recordSuccess(flowIdentifier)
       case Some(e) =>
@@ -496,7 +492,6 @@ class TriggeredGraphExecution(
           override def call(): Option[TableIdentifier] = {
             flowExecutions.get(flowName).flatMap { f =>
               try {
-                f.markFinalEventDecided()
                 pipelineState.put(flowName, StreamState.CANCELED)
                 stopFlow(f)
                 None

@@ -610,14 +610,10 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   }
 
   /**
-   * Waits for each run's stop in turn, so that cleanup does not start while a run is still
-   * stopping. The run is removed from the cache once its wait ends, whatever the outcome, since
-   * a stop that timed out can return while the run still runs. An interrupt of the calling
-   * thread ends the wait for the remaining runs, which are removed without a wait, and the
-   * interrupt is kept. Each run's wait is bounded on its own, so the waits for several runs can
-   * add up. A timeout bounds graceful termination: once it runs out, the operation that timed
-   * out reports its own failure, and the owner's teardown still cleans up as much as it
-   * reasonably can.
+   * Waits for each run's stop in turn, so cleanup does not start while a run is still stopping.
+   * Each run has its own bounded wait, and is removed from the cache once that wait ends. An
+   * interrupt of the calling thread ends the remaining waits, removes those runs without a wait,
+   * and is kept.
    */
   private def awaitPipelineStops(runs: Seq[(String, PipelineUpdateContext)]): Unit = {
     val pending = runs.iterator

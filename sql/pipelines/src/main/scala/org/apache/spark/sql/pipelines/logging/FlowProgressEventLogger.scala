@@ -112,16 +112,6 @@ class FlowProgressEventLogger(eventCallback: PipelineEvent => Unit) extends Logg
     knownIdleFlows.remove(flowExecution.identifier)
   }
 
-  /**
-   * Records RUNNING unless the flow's final event is already decided. The check and the record hold
-   * the monitor that every final event takes, so a final event decided meanwhile is recorded after
-   * RUNNING.
-   */
-  def recordRunningUnlessFinal(flow: ResolvedFlow, finalEventDecided: => Boolean): Unit =
-    synchronized {
-      if (!finalEventDecided) recordRunning(flow)
-    }
-
   /** Records flow progress events with flow status as RUNNING. */
   def recordRunning(flow: ResolvedFlow): Unit = synchronized {
     eventCallback(

@@ -55,7 +55,7 @@ class PipelineRunEventBuffer extends Logging {
     eventsAtTerminal = None
   }
 
-  def getEvents: Seq[PipelineEvent] = events.toSeq
+  def getEvents: Seq[PipelineEvent] = synchronized { events.toSeq }
 
   /** The events as of the run's terminal event, if the run has reported one. */
   def getEventsAtTerminal: Option[Seq[PipelineEvent]] = synchronized { eventsAtTerminal }
