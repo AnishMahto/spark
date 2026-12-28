@@ -360,9 +360,14 @@ class BatchTableWrite(
       if (nanosLeft < 0) {
         throw new TimeoutException(s"Failed to stop the write of flow $identifier.")
       }
-      if (!write.exists(!_.isCompleted)) return
+      val pending = write.filterNot(_.isCompleted)
+      if (pending.isEmpty) return
       spark.sparkContext.cancelJobsWithTag(jobTag)
-      Thread.sleep(math.max(math.min(100L, nanosLeft / 1000000L), 1L))
+      // Waits on the write itself, so its end is seen as soon as it happens. The wait is capped, so
+      // the cancel is sent again for a write that submits a job after an earlier cancel.
+      val wait = Duration(math.min(100000000L, nanosLeft), TimeUnit.NANOSECONDS)
+      try ThreadUtils.awaitReady(pending.get, wait)
+      catch { case _: TimeoutException => }
     }
   }
 

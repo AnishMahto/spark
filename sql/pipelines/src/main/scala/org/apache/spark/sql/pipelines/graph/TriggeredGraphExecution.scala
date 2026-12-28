@@ -356,7 +356,8 @@ class TriggeredGraphExecution(
   }
 
   /**
-   * Record the specified flow as failed and any downstream flows as failed.
+   * Record the specified flow as failed. Its downstream flows are skipped once the failure is
+   * non-retryable, not while the flow still has retries left.
    *
    * @param e The error that caused the query to fail.
    * @param failedToStart Whether the flow failed to start. Such a failure is logged at ERROR even
