@@ -192,6 +192,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
    * A streaming table write for the flow, built as the planner builds it. `wrap` changes the query
    * that the write starts, so a test can change what the query reports.
    */
+  /**
+   * Runs the test streams' attempts. The global pool is too small for the streams a test holds in a
+   * stop, so a stop that is held there blocks the stops of the other streams.
+   */
+  private lazy val streamWriteContext: ExecutionContext =
+    ExecutionContext.fromExecutor(ThreadUtils.newDaemonCachedThreadPool("stream-write-test"))
+
   private def streamWriteOf(
       updateContext: TestPipelineUpdateContext,
       flowName: String,
@@ -209,7 +216,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       trigger = trigger,
       destination = resolved.table(identifier),
       sqlConf = Map.empty
-    )(ExecutionContext.global) {
+    )(streamWriteContext) {
       override def startStream(): StreamingQuery = wrap(super.startStream())
     }
   }
