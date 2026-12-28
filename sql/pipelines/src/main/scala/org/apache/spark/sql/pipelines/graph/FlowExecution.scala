@@ -162,8 +162,8 @@ trait FlowExecution {
       _attempt = Option(attempt)
       Option(
         attempt.transform { outcome =>
-          // Whichever thread decides the final event reads this result only as a status. A flow
-          // that was stopped ends as STOPPED, whatever its write did after the stop.
+          // The scheduling thread decides this attempt's final event, reading this result only as a
+          // status. A flow that was stopped ends as STOPPED, whatever its write did after the stop.
           if (stopped.get()) Success(ExecutionResult.STOPPED)
           else outcome.map(_ => ExecutionResult.FINISHED)
         }
@@ -218,17 +218,27 @@ object FlowExecution {
     // A pool thread outlives the run that submitted the body, so the body runs with that run's
     // thread-local state, captured here, on the submitting thread.
     val threadLocals = SQLExecution.captureThreadLocals(spark)
+    // Spark Connect installs a session's classloader on its thread, and data source lookup uses it,
+    // so the worker takes the submitting thread's classloader for the body as well.
+    val classLoader = Thread.currentThread().getContextClassLoader
     ec.execute(() => {
       // runWith resets the worker's state only when its body returns, so the body's error is
       // caught inside it, and the state is reset when the attempt fails.
       promise.complete(
-        threadLocals.runWith(
-          try Success(body)
-          catch {
+        threadLocals.runWith {
+          val worker = Thread.currentThread()
+          val previous = worker.getContextClassLoader
+          worker.setContextClassLoader(classLoader)
+          try {
+            Success(body)
+          } catch {
             case e @ (_: Error | _: InterruptedException | _: ControlThrowable) =>
               Failure(new SparkFatalException(e))
             case e: Throwable => Failure(e)
-          }))
+          } finally {
+            worker.setContextClassLoader(previous)
+          }
+        })
     })
     promise.future
   }
@@ -264,18 +274,9 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
       // Saturates at the longest finite wait, so a timeout too large for a finite duration still
       // bounds the stop.
       val timeout = Duration(TimeUnit.MILLISECONDS.toNanos(timeoutMs), TimeUnit.NANOSECONDS)
-      ThreadUtils.awaitResult(
-        Future {
-          try {
-            query.stop()
-          } catch {
-            // A future whose body throws an error that NonFatal rejects never completes, so the
-            // wait would time out instead of reporting the error. SparkFatalException carries it
-            // to awaitResult, which rethrows it.
-            case e: Throwable if !NonFatal(e) => throw new SparkFatalException(e)
-          }
-        },
-        timeout)
+      // Runs on the pool with the run's thread state, as the flow's other work does. Its failures
+      // are wrapped as the flow's attempts are, so awaitResult rethrows them.
+      ThreadUtils.awaitResult(FlowExecution.completingFuture(spark)(query.stop()), timeout)
     }
   }
 
