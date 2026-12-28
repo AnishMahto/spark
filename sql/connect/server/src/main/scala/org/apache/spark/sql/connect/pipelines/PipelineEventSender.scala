@@ -47,9 +47,7 @@ class PipelineEventSender(
     with AutoCloseable {
 
   private final val queueCapacity: Int =
-    sessionHolder.session.conf
-      .get(SQLConf.PIPELINES_EVENT_QUEUE_CAPACITY.key)
-      .toInt
+    sessionHolder.session.sessionState.conf.getConf(SQLConf.PIPELINES_EVENT_QUEUE_CAPACITY)
 
   // ExecutorService for background event processing
   private val executor: ThreadPoolExecutor =
