@@ -20,6 +20,7 @@ import java.io.{InterruptedIOException, IOException}
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
+import java.util.UUID
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
@@ -706,6 +707,51 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     awaitCondition("The batch job is still running after the stop.")(
       spark.sparkContext.statusTracker.getActiveJobIds().isEmpty
     )
+  }
+
+  /**
+   * Gives every thread of the flow pool a job tag, as a thread that a Connect operation starts
+   * would have. Each task holds its thread until every task has started, so each thread takes one.
+   */
+  private def tagEveryPoolThread(tag: String): Unit = {
+    val tasks = FlowExecution.threadPool.getPoolSize + 8
+    val started = new CountDownLatch(tasks)
+    val release = new CountDownLatch(1)
+    (1 to tasks).foreach { _ =>
+      FlowExecution.threadPool.execute { () =>
+        spark.sparkContext.addJobTag(tag)
+        started.countDown()
+        release.await(60, TimeUnit.SECONDS)
+      }
+    }
+    assert(started.await(60, TimeUnit.SECONDS), "The pool's threads did not all start.")
+    release.countDown()
+  }
+
+  test("a batch write does not carry a job tag that another run left on its pool thread") {
+    resetGate()
+    val tagOfOtherRun = s"other-run-${UUID.randomUUID()}"
+    tagEveryPoolThread(tagOfOtherRun)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "blocked_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
+      )
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The batch job never started.")
+    // The write belongs to this run, so cancelling the other run's tag leaves it running.
+    spark.sparkContext.cancelJobsWithTag(tagOfOtherRun)
+    releaseGate()
+    runner.join(60 * 1000)
+    assert(!runner.isAlive, "The run did not return.")
+    assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+    // A retry would hide a cancelled attempt in the run's state, so the attempts are checked.
+    assert(
+      !progressOf(updateContext, "blocked_mv").contains(FlowStatus.FAILED),
+      "The write was cancelled by another run's job tag.")
+    assert(runStates(updateContext) == Seq(RunState.COMPLETED), s"${runStates(updateContext)}")
   }
 
   test("a termination timeout too large to add to a clock reading does not run out at once") {

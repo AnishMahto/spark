@@ -31,6 +31,7 @@ import org.apache.spark.sql.{Dataset, Row}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.classic.ClassicConversions._
 import org.apache.spark.sql.classic.SparkSession
+import org.apache.spark.sql.execution.SQLExecution
 import org.apache.spark.sql.pipelines.autocdc.{
   Scd1BatchProcessor,
   Scd1ForeachBatchHandler,
@@ -199,7 +200,7 @@ object FlowExecution {
   }
 
   /** A thread pool used to execute `FlowExecutions`. */
-  private val threadPool: ThreadPoolExecutor = {
+  private[graph] val threadPool: ThreadPoolExecutor = {
     ThreadUtils.newDaemonCachedThreadPool("FlowExecution")
   }
 
@@ -211,11 +212,15 @@ object FlowExecution {
    * `SparkFatalException`: `Error`, `InterruptedException` and `ControlThrowable`. Other errors are
    * passed as they are. `FlowExecution.exception` unwraps the wrapper.
    */
-  private[graph] def completingFuture[T](body: => T)(implicit ec: ExecutionContext): Future[T] = {
+  private[graph] def completingFuture[T](
+      spark: SparkSession)(body: => T)(implicit ec: ExecutionContext): Future[T] = {
     val promise = Promise[T]()
+    // A pool thread outlives the run that submitted the body, so the body runs with that run's
+    // thread-local state, captured here, on the submitting thread.
+    val threadLocals = SQLExecution.captureThreadLocals(spark)
     ec.execute(() => {
       promise.complete(
-        try Success(body)
+        try Success(threadLocals.runWith(body))
         catch {
           case e @ (_: Error | _: InterruptedException | _: ControlThrowable) =>
             Failure(new SparkFatalException(e))
@@ -288,7 +293,7 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
     )
     val streamingQuery = SparkSessionUtils.withSqlConf(spark, sqlConf.toList: _*)(startStream())
     _streamingQuery = Option(streamingQuery)
-    FlowExecution.completingFuture(streamingQuery.awaitTermination())
+    FlowExecution.completingFuture(spark)(streamingQuery.awaitTermination())
   }
 }
 
@@ -359,8 +364,7 @@ class BatchTableWrite(
     SparkSessionUtils.withSqlConf(spark, sqlConf.toList: _*) {
       updateContext.flowProgressEventLogger.recordRunning(flow = flow)
       val data = graph.reanalyzeFlow(flow, sessionCaseSensitive).df
-      val future = FlowExecution.completingFuture {
-        // Job tags are per thread, and this thread runs other flows later.
+      val future = FlowExecution.completingFuture(spark) {
         spark.sparkContext.addJobTag(jobTag)
         try {
           // Fails rather than succeeds, so that a flow stopped before it writes ends as STOPPED.

@@ -67,10 +67,8 @@ abstract class GraphExecution(
 
     env.flowProgressEventLogger.recordStart(flowExecution)
 
-    // Registered before the attempt starts, so a stop that reaches the flow as it starts finds its
-    // execution and stops it.
-    flowExecutions.put(flow.identifier, flowExecution)
     flowExecution.executeAsync()
+    flowExecutions.put(flow.identifier, flowExecution)
     Option(flowExecution)
   }
 
