@@ -258,6 +258,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     input
   }
 
+  /** The checkpoint paths under a storage root, so a test can show that a reset rolled none. */
+  private def checkpointPaths(root: String): Set[String] = {
+    val paths = Files.walk(java.nio.file.Paths.get(root))
+    try paths.toArray.map(_.toString).filter(_.contains("_checkpoints")).toSet
+    finally paths.close()
+  }
+
   /** Resolves and materializes the pipeline's graph, as a run does before it starts the graph. */
   private def initializeGraph(updateContext: TestPipelineUpdateContext): DataflowGraph = {
     val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
@@ -2216,6 +2223,69 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       releaseSetup.countDown()
       releaseGate()
       runner.join(60 * 1000)
+    }
+  }
+
+  test("a stop before a checkpoint reset leaves the checkpoints and tables unchanged") {
+    resetGate()
+    releaseGate()
+    val input = newStreamingInput()
+    val resolving = new CountDownLatch(1)
+    val releaseResolution = new CountDownLatch(1)
+    @volatile var holdResolution = false
+    def pipeline: DataflowGraph = {
+      val context = new TestGraphRegistrationContext(spark) {
+        registerTable(
+          "resolution_held_stream",
+          query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+            if (holdResolution) {
+              resolving.countDown()
+              releaseResolution.await(60, TimeUnit.SECONDS)
+            }
+            input.toDF().logicalPlan
+          })
+        )
+      }
+      context.toDataflowGraph
+    }
+    val root = Files.createTempDirectory("resolution-stop-checkpoints").toFile.getCanonicalPath
+    val tableName = fullyQualifiedIdentifier("resolution_held_stream").quotedString
+    // A first run that completes, so that a full refresh has a checkpoint to roll and rows to lose.
+    val firstRun = TestPipelineUpdateContext(spark, pipeline, root)
+    firstRun.pipelineExecution.runPipeline()
+    assert(runStates(firstRun) == Seq(RunState.COMPLETED), s"${runStates(firstRun)}")
+    val rows = spark.table(tableName).count()
+    assert(rows > 0L, "The first run wrote no rows.")
+    val checkpoints = checkpointPaths(root)
+    assert(checkpoints.nonEmpty, "The first run created no checkpoint.")
+
+    holdResolution = true
+    try {
+      val fullRefresh = TestPipelineUpdateContext(
+        spark, pipeline, root, fullRefreshTables = AllTables)
+      val (runner, runError) = runInThread(fullRefresh.pipelineExecution.runPipeline())
+      try {
+        assert(resolving.await(60, TimeUnit.SECONDS), "Resolution never reached the flow.")
+        val (stopper, stopError) = runInThread(fullRefresh.pipelineExecution.stopPipeline())
+        awaitTimedWaiting(stopper)
+
+        releaseResolution.countDown()
+        stopper.join(60 * 1000)
+        runner.join(60 * 1000)
+        assert(!stopper.isAlive && !runner.isAlive, "The stop or the run did not return.")
+        assert(stopError.get() == null, s"stopPipeline failed: ${stopError.get()}")
+        assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+        assert(runStates(fullRefresh) == Seq(RunState.CANCELED), s"${runStates(fullRefresh)}")
+        // The stop was observed before the reset, so no checkpoint was rolled and no table was
+        // truncated.
+        assert(checkpointPaths(root) == checkpoints, "The stop rolled a checkpoint.")
+        assert(spark.table(tableName).count() == rows, "The stop changed the table.")
+      } finally {
+        releaseResolution.countDown()
+        runner.join(60 * 1000)
+      }
+    } finally {
+      holdResolution = false
     }
   }
 
