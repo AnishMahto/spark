@@ -650,8 +650,9 @@ object TriggeredGraphExecution {
    * Picks the run-termination reason from the failures that stopped flows: flows that exhausted
    * their retries, and flows that failed with a non-retryable error, such as a fatal error or a
    * streaming source change. Several flows can stop a run and `failures` comes from an unordered
-   * map, so the first non-retryable failure the scheduler records is chosen, with ties broken by
-   * flow name, to keep the reported reason stable across otherwise-identical runs.
+   * map, so the first non-retryable failure the scheduler records, by its clock reading, is chosen,
+   * with ties broken by flow name, to keep the reported reason stable across otherwise-identical
+   * runs.
    */
   private[graph] def chooseRunTerminationReason(
       failures: Iterator[(TableIdentifier, TriggeredFailureInfo)]): Option[RunTerminationReason] = {

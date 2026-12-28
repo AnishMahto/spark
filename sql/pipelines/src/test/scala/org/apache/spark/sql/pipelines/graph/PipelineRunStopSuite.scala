@@ -724,6 +724,23 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
   }
 
+  test("a streaming stop with a termination timeout too large for a finite duration succeeds") {
+    resetGate()
+    val input = newStreamingInput()
+    val pipelineDef = streamingPipeline(input, "blocked_stream")
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val largestTimeout = Long.MaxValue.toString
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> largestTimeout) {
+      updateContext.pipelineExecution.startPipeline()
+      assert(
+        PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+        "The stream never started.")
+      updateContext.pipelineExecution.stopPipeline()
+    }
+    assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
+    assert(spark.streams.active.isEmpty, s"Streams are still active: ${spark.streams.active.toSeq}")
+  }
+
   test("a stop before a batch write begins prevents the write") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView("unstarted_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
@@ -3253,6 +3270,43 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(
       statuses.count(_ == FlowStatus.COMPLETED) == 1 && !statuses.contains(FlowStatus.STOPPED),
       s"The write's events were $statuses.")
+  }
+
+  test("a retry limit written with surrounding spaces is read as Spark validated it") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "spaced_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value")),
+        sqlConf = Map(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> " 1")
+      )
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val resolvedGraph = initializeGraph(updateContext)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val attempts = new AtomicInteger()
+    withSQLConf(
+        SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
+        SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
+      val graphExecution = new TriggeredGraphExecution(
+        resolvedGraph,
+        updateContext,
+        onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+        override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+          // The first attempt fails to start, and its failure reads the retry limit.
+          if (attempts.incrementAndGet() == 1) {
+            throw new IllegalStateException("The flow failed to start.")
+          }
+          super.planAndStartFlow(flow)
+        }
+      }
+      graphExecution.start()
+      graphExecution.awaitCompletion()
+    }
+    assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
+    val statuses = progressOf(updateContext, "spaced_mv")
+    assert(
+      statuses.count(_ == FlowStatus.FAILED) == 1 && statuses.count(_ == FlowStatus.COMPLETED) == 1,
+      s"The flow's events were $statuses.")
   }
 
   test("an interrupt-type error at a flow's startup fails that attempt, and its retry runs") {
