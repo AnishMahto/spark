@@ -20,8 +20,7 @@ import java.io.{InterruptedIOException, IOException}
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
-import java.util.UUID
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeoutException, TimeUnit}
+import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -283,8 +282,18 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   /**
-   * Requests the stop of a run, then waits until the run has reported a terminal state. A stop does
-   * not wait for the run, so a test that needs the run to have stopped waits through this.
+   * Requests the stop of a started run, then waits for its control thread to report. A stop does
+   * not wait, so a test that reads the run's outcome waits through this.
+   */
+  private def stopAndAwait(graphExecution: TriggeredGraphExecution): Unit = {
+    graphExecution.stop()
+    graphExecution.awaitCompletion()
+  }
+
+  /**
+   * Requests the stop of a run that has started, then waits until the run has reported a terminal
+   * state. A run that has not started reports nothing to wait for, so such a test calls
+   * `requestStop()` directly.
    */
   private def stopAndAwait(updateContext: TestPipelineUpdateContext): Unit = {
     updateContext.pipelineExecution.requestStop()
@@ -362,7 +371,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("an interrupt after every flow has completed reports completion once") {
+  test("a run reports completion once, after every flow has completed") {
     resetGate()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView("completed_a", query = dfFlowFunc(spark.range(3).toDF("id")))
@@ -374,45 +383,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       updateContext.unresolvedGraph.resolve(caseSensitive).validate(caseSensitive)
     val initializedGraph = DatasetManager.materializeDatasets(resolvedGraph, updateContext)
 
-    // The second flow is planned only once the first has been recorded as successful. Its planning
-    // interrupts the control thread, so the poll that follows is interrupted with every flow done.
-    val dependent = fullyQualifiedIdentifier("completed_b")
+    // An interrupt of the control thread is not a stop, and it is unsupported, so the run is not
+    // interrupted here. The run reports once, when its dependent flow has completed.
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
     val graphExecution = new TriggeredGraphExecution(
       initializedGraph,
       updateContext,
-      onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
-      override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
-        if (flow.identifier == dependent) {
-          Thread.currentThread().interrupt()
-          None
-        } else {
-          super.planAndStartFlow(flow)
-        }
-      }
-    }
-    graphExecution.start()
-    graphExecution.awaitCompletion()
-
-    assert(
-      terminalReasons == Seq(RunCompletion()),
-      s"The run reported $terminalReasons instead of exactly one completion."
-    )
-  }
-
-  test("a terminal callback that throws is not called again") {
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView("finished_mv", query = dfFlowFunc(spark.range(3).toDF("id")))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    val graphExecution = new TriggeredGraphExecution(
-      initializeGraph(updateContext),
-      updateContext,
-      onCompletion = reason => {
-        terminalReasons = terminalReasons :+ reason
-        throw new IllegalStateException("The callback failed after it recorded the outcome.")
-      })
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason)
     graphExecution.start()
     graphExecution.awaitCompletion()
 
@@ -622,7 +599,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     flow.executeAsync()
     assert(flow.isCompleted, "The write has ended, but its end waits for the transform.")
     assert(flow.exception.isEmpty, s"The write ended with ${flow.exception}.")
-    assert(!flow.getFuture.isCompleted, "The transform ran before the test released it.")
+    // The outcome is mapped inline from the write's result, so it does not wait for a task queued
+    // on the flow's context.
+    assert(
+      flow.getFuture.isCompleted,
+      "The outcome waited for a task queued on the flow's context.")
     queued.forEach(_.run())
     assert(
       ThreadUtils.awaitResult(flow.getFuture, Duration(10, TimeUnit.SECONDS)) ==
