@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.pipelines.graph
 
-import java.io.{InterruptedIOException, IOException}
+import java.io.IOException
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
@@ -1375,51 +1375,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       s"The skip events were $skipMessages.")
   }
 
-  /**
-   * Runs a pipeline whose only flow's startup throws `interrupt` on the scheduling thread. Returns
-   * the run's terminal reasons and the flow's statuses.
-   */
-  private def runWithStartupInterrupt(
-      interrupt: Throwable): (Seq[RunTerminationReason], Seq[FlowStatus]) = {
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        "interrupted_startup_mv",
-        query = dfFlowFunc(spark.range(3).toDF("value")))
-    }
-    val updateContext = new TestPipelineUpdateContext(
-      spark,
-      pipelineDef.toDataflowGraph,
-      storageRoot) {
-      override val eventCallback: PipelineEvent => Unit = { event =>
-        eventBuffer.addEvent(event)
-        if (event.details == FlowProgress(FlowStatus.STARTING)) throw interrupt
-      }
-    }
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    val graphExecution = new TriggeredGraphExecution(
-      initializeGraph(updateContext),
-      updateContext,
-      onCompletion = reason => terminalReasons = terminalReasons :+ reason)
-    graphExecution.start()
-    graphExecution.awaitCompletion()
-    (terminalReasons, progressOf(updateContext, "interrupted_startup_mv"))
-  }
-
-  test("a closed-by-interrupt I/O error in a flow's startup ends the run without retrying it") {
-    val (reasons, statuses) = runWithStartupInterrupt(new ClosedByInterruptException())
-    assert(reasons == Seq(UnexpectedRunFailure()), s"The run reported $reasons.")
-    assert(statuses.count(_ == FlowStatus.STARTING) == 1, s"The flow's events were $statuses.")
-    assert(statuses.count(_ == FlowStatus.FAILED) == 1, s"The flow's events were $statuses.")
-  }
-
-  test("an interrupted I/O error in a flow's startup ends the run without retrying it") {
-    val interrupt = new InterruptedIOException("The startup was interrupted.")
-    val (reasons, statuses) = runWithStartupInterrupt(interrupt)
-    assert(reasons == Seq(UnexpectedRunFailure()), s"The run reported $reasons.")
-    assert(statuses.count(_ == FlowStatus.STARTING) == 1, s"The flow's events were $statuses.")
-    assert(statuses.count(_ == FlowStatus.FAILED) == 1, s"The flow's events were $statuses.")
-  }
-
   test("a batch write stopped while it runs records RUNNING before its STOPPED event") {
     resetGate()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
@@ -2661,10 +2616,15 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       registerMaterializedView(
         "fatal_read_mv",
         query = sqlFlowFunc(spark, "SELECT * FROM fatal_write_mv"))
-      // Independent of the failed write, and held until the write's FAILED event.
+      // Held until the write's FAILED event, then completes.
       registerMaterializedView(
-        "independent_mv",
+        "gate_mv",
         query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value")))))
+      // Reads the gate, so it can start only after the write's FAILED event, and only if the run
+      // keeps scheduling after the fatal error.
+      registerMaterializedView(
+        "after_gate_mv",
+        query = sqlFlowFunc(spark, "SELECT * FROM gate_mv"))
     }
     resetGate()
     // scalastyle:off throwerror
@@ -2702,16 +2662,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     try {
       graphExecution.start()
       assert(writeFailed.await(60, TimeUnit.SECONDS), "The write's FAILED event did not arrive.")
-      // The independent flow completes only if the run keeps other flows running after the fatal
-      // error. A rethrow of the fatal error would stop it before it completes.
+      // The gate, and the flow that reads it, complete only if the run keeps scheduling after the
+      // fatal error. A rethrow of the fatal error would stop the gate and start nothing after it.
       releaseGate()
       assert(
         reported.await(60, TimeUnit.SECONDS),
         "The run did not report after its write threw a fatal error.")
-      val independent = progressOf(updateContext, "independent_mv")
-      assert(
-        independent.contains(FlowStatus.COMPLETED),
-        s"The independent flow's statuses: $independent.")
+      val reader = progressOf(updateContext, "after_gate_mv")
+      assert(reader.contains(FlowStatus.COMPLETED), s"The flow that reads the gate: $reader.")
       assert(terminal.exists(_.terminalState == RunState.FAILED), s"The run reported $terminal.")
       // The run ends with the fatal write's failure as its reason, and the fatal error as its
       // cause.

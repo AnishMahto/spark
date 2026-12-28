@@ -301,13 +301,14 @@ class TriggeredGraphExecution(
           }
         } catch {
           // A failure to start is the flow's failure, recorded here once, at ERROR even when a
-          // retry follows. An interrupt is recorded likewise and fails the run.
+          // retry follows. An interrupt of the scheduling thread is recorded likewise and fails the
+          // run. Other failures, including I/O interrupts, are retried as on base.
           case ex: Throwable =>
             // A query that started before this failure must not report RUNNING after its FAILED,
             // so the attempt's final event is decided first.
             flowExecutions.get(flowIdentifier).foreach(_.markFinalEventDecided())
             recordFailed(flowIdentifier, ex, failedToStart = true)
-            if (PipelineExecution.isInterruptType(ex)) throw ex
+            if (ex.isInstanceOf[InterruptedException]) throw ex
         }
       }
 
@@ -647,8 +648,9 @@ object TriggeredGraphExecution {
   }
 
   /**
-   * Picks the run-termination reason from the flows whose execution was stopped because they
-   * exhausted their retries. Several flows can stop a run and `failures` comes from an unordered
+   * Picks the run-termination reason from the failures that stopped flows: flows that exhausted
+   * their retries, and flows that failed with a non-retryable error, such as a fatal error or a
+   * streaming source change. Several flows can stop a run and `failures` comes from an unordered
    * map, so the earliest failure is chosen - ties broken by flow name - to keep the reported
    * reason stable across otherwise-identical runs.
    */
