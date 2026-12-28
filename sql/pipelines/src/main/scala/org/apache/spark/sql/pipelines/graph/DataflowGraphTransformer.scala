@@ -374,12 +374,16 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable with 
       completionService: ExecutorCompletionService[Unit],
       inFlight: Int,
       timeoutMs: Long): Nothing = {
-    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    // Elapsed time is measured against the timeout, not a deadline: a timeout too large for a
+    // nanosecond count would overflow when added to a clock reading.
+    val start = System.nanoTime()
+    val timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    def nanosLeft(): Long = timeoutNanos - (System.nanoTime() - start)
     var remaining = inFlight
     try {
-      while (remaining > 0 && System.nanoTime() < deadline) {
+      while (remaining > 0 && nanosLeft() > 0) {
         try {
-          if (completionService.poll(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) != null) {
+          if (completionService.poll(nanosLeft(), TimeUnit.NANOSECONDS) != null) {
             remaining -= 1
           }
         } catch {

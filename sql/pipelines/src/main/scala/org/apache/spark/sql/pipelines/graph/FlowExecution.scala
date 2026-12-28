@@ -346,14 +346,18 @@ class BatchTableWrite(
   override def stop(): Unit = {
     super.stop()
     val timeoutMs = spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
-    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    // Elapsed time is measured against the timeout, not a deadline: a timeout too large for a
+    // nanosecond count would overflow when added to a clock reading.
+    val start = System.nanoTime()
+    val timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
     // The write can submit a job after an earlier cancel, so one cancel is not enough.
     while (write.exists(!_.isCompleted)) {
-      if (System.nanoTime() > deadline) {
+      val nanosLeft = timeoutNanos - (System.nanoTime() - start)
+      if (nanosLeft < 0) {
         throw new TimeoutException(s"Failed to stop the write of flow $identifier.")
       }
       spark.sparkContext.cancelJobsWithTag(jobTag)
-      Thread.sleep(math.max(math.min(100L, (deadline - System.nanoTime()) / 1000000L), 1L))
+      Thread.sleep(math.max(math.min(100L, nanosLeft / 1000000L), 1L))
     }
   }
 

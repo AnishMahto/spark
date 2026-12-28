@@ -704,6 +704,26 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     )
   }
 
+  test("a termination timeout too large to add to a clock reading does not run out at once") {
+    resetGate()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "blocked_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
+      )
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val largestTimeout = Long.MaxValue.toString
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> largestTimeout) {
+      updateContext.pipelineExecution.startPipeline()
+      assert(
+        PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+        "The batch job never started.")
+      updateContext.pipelineExecution.stopPipeline()
+    }
+    assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
+  }
+
   test("a stop before a batch write begins prevents the write") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView("unstarted_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
