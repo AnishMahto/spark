@@ -765,22 +765,29 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(runStates(updateContext) == Seq(RunState.COMPLETED), s"${runStates(updateContext)}")
   }
 
-  test("a failed attempt leaves no thread-local state on the pool thread that ran it") {
-    val failedTag = s"failed-run-${UUID.randomUUID()}"
-    spark.sparkContext.addJobTag(failedTag)
-    val attempt = try {
-      FlowExecution.completingFuture[Unit](spark) {
-        throw new IllegalStateException("The attempt failed.")
-      }(ExecutionContext.fromExecutor(FlowExecution.threadPool))
+  test("a failed attempt leaves no thread-local state on the thread that ran it") {
+    val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+    val ec = ExecutionContext.fromExecutor(worker)
+    try {
+      // The worker starts before the tag is set, so it does not inherit the tag from this thread.
+      ThreadUtils.awaitResult(Future(())(ec), Duration(60, TimeUnit.SECONDS))
+      val failedTag = s"failed-run-${UUID.randomUUID()}"
+      spark.sparkContext.addJobTag(failedTag)
+      val attempt = try {
+        FlowExecution.completingFuture[Unit](spark) {
+          throw new IllegalStateException("The attempt failed.")
+        }(ec)
+      } finally {
+        spark.sparkContext.removeJobTag(failedTag)
+      }
+      assert(Try(ThreadUtils.awaitResult(attempt, Duration(60, TimeUnit.SECONDS))).isFailure)
+      val tagsAfter = ThreadUtils.awaitResult(
+        Future(Option(spark.sparkContext.getLocalProperty(SparkContext.SPARK_JOB_TAGS)))(ec),
+        Duration(60, TimeUnit.SECONDS))
+      assert(!tagsAfter.exists(_.contains(failedTag)), "The worker kept the failed attempt's tag.")
     } finally {
-      spark.sparkContext.removeJobTag(failedTag)
+      worker.shutdownNow()
     }
-    assert(Try(ThreadUtils.awaitResult(attempt, Duration(60, TimeUnit.SECONDS))).isFailure)
-    val tagsOnThreads = onEveryPoolThread(
-      Option(spark.sparkContext.getLocalProperty(SparkContext.SPARK_JOB_TAGS)))
-    assert(
-      !tagsOnThreads.flatten.exists(_.contains(failedTag)),
-      "A pool thread kept the failed attempt's job tag.")
   }
 
   test("a termination timeout too large to add to a clock reading does not run out at once") {
