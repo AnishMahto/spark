@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.pipelines.graph
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkException, SparkFunSuite}
 import org.apache.spark.sql.streaming.StreamingQueryException
 
 /**
@@ -106,22 +106,25 @@ class GraphExecutionSuite extends SparkFunSuite {
     }
   }
 
-  test("determineFlowExecutionActionFromError retries an in-query error that a stream wraps") {
+  test("a stream's executor error stays retryable when a job abort wraps it") {
     // scalastyle:off throwerror
-    val fatalInQuery = new OutOfMemoryError("The JVM is out of memory.")
+    val executorError = new OutOfMemoryError("An executor ran out of memory.")
     // scalastyle:on throwerror
-    // A stream wraps any error from its query in StreamingQueryException, which is not fatal, so
-    // the stream keeps its retry path.
+    // An executor error reaches the query thread inside a job abort, so the query failure's direct
+    // cause is not fatal and the stream keeps its retry path.
+    val jobAbort = new SparkException("Job aborted due to stage failure.", executorError)
     val wrapped = new StreamingQueryException(
       queryDebugString = "",
-      cause = fatalInQuery,
+      cause = jobAbort,
       startOffset = "",
       endOffset = "",
       errorClass = "STREAM_FAILED",
       messageParameters = Map("id" -> "query-id", "runId" -> "run-id", "message" -> "failed"))
+    val failure = FlowExecution.failureCause(wrapped)
+    assert(failure eq wrapped, s"The job abort was unwrapped to $failure.")
     assert(
       GraphExecution.determineFlowExecutionActionFromError(
-        ex = wrapped,
+        ex = failure,
         flowDisplayName = "flow_a",
         currentNumTries = 1,
         maxAllowedRetries = 3) == GraphExecution.RetryFlowExecution)

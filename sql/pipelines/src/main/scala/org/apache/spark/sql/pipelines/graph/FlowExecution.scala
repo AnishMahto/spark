@@ -39,8 +39,8 @@ import org.apache.spark.sql.pipelines.autocdc.{
 }
 import org.apache.spark.sql.pipelines.graph.QueryOrigin.ExceptionHelpers
 import org.apache.spark.sql.pipelines.util.SparkSessionUtils
-import org.apache.spark.sql.streaming.{OutputMode, StreamingQuery, Trigger}
-import org.apache.spark.util.{SparkFatalException, ThreadUtils}
+import org.apache.spark.sql.streaming.{OutputMode, StreamingQuery, StreamingQueryException, Trigger}
+import org.apache.spark.util.{SparkFatalException, ThreadUtils, Utils}
 
 /**
  * A flow's execution may complete for two reasons:
@@ -132,11 +132,8 @@ trait FlowExecution {
   }
 
   /** Returns an optional exception that occurred during execution, if any. */
-  def exception: Option[Throwable] = _attempt.flatMap(_.value).flatMap(_.failed.toOption).map {
-    // Undoes the wrapping that `completingFuture` applies, so that the error's own class is seen.
-    case wrapped: SparkFatalException => wrapped.throwable
-    case error => error
-  }
+  def exception: Option[Throwable] =
+    _attempt.flatMap(_.value).flatMap(_.failed.toOption).map(FlowExecution.failureCause)
 
   /**
    * Executes this FlowExecution synchronously to perform its intended update.
@@ -197,6 +194,18 @@ trait FlowExecution {
 }
 
 object FlowExecution {
+
+  /**
+   * Undoes the wrapping that `completingFuture` applies, so that the error's own class is seen.
+   * A fatal error on a stream's query thread is the direct cause of its query failure, and it ends
+   * the stream. An executor error reaches that thread inside a job abort, so its direct cause is
+   * not fatal, and the stream stays retryable. Walking the cause chain would make it final.
+   */
+  private[graph] def failureCause(error: Throwable): Throwable = error match {
+    case wrapped: SparkFatalException => wrapped.throwable
+    case failed: StreamingQueryException if Utils.isFatalError(failed.getCause) => failed.getCause
+    case other => other
+  }
 
   /** A thread pool used to execute `FlowExecutions`. */
   private val threadPool: ThreadPoolExecutor = {

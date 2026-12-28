@@ -32,9 +32,11 @@ import org.apache.logging.log4j.Level
 import org.mockito.Mockito
 import org.scalatest.time.{Seconds, Span}
 
+import org.apache.spark.sql.{DataFrame, SQLContext}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability, TableProvider}
 import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.execution.streaming.{Offset, Source}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
@@ -42,9 +44,10 @@ import org.apache.spark.sql.pipelines.common.{FlowStatus, RunState}
 import org.apache.spark.sql.pipelines.logging.{EventLevel, FlowProgress, FlowProgressEventLogger,
   PipelineEvent, RunProgress, StreamListener}
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
+import org.apache.spark.sql.sources.StreamSourceProvider
 import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryListener, Trigger}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.StructType
+import org.apache.spark.sql.types.{LongType, StructField, StructType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 import org.apache.spark.util.ThreadUtils
 
@@ -2610,6 +2613,62 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("a fatal error on a stream's query thread ends the flow without a retry") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "fatal_stream",
+        query = Option(dfFlowFunc(spark.readStream
+          .format(classOf[FatalOffsetSourceProvider].getName)
+          .load())))
+      // Reads the failed stream, so it is skipped for the upstream failure.
+      registerMaterializedView(
+        "fatal_stream_reader",
+        query = sqlFlowFunc(spark, "SELECT * FROM fatal_stream"))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    @volatile var terminal: Option[RunTerminationReason] = None
+    val reported = new CountDownLatch(1)
+    val graph = initializeGraph(updateContext)
+    // Retries are enabled, so the test fails if the fatal error is retried. The query thread
+    // raises the error on the driver, as its offset read does.
+    // scalastyle:off throwerror
+    FatalOffsetSourceProvider.offsetError =
+      Some(new InternalError("The source cannot read its offset."))
+    // scalastyle:on throwerror
+    val graphExecution = new TriggeredGraphExecution(
+      graph,
+      updateContext,
+      onCompletion = reason => {
+        terminal = Some(reason)
+        reported.countDown()
+      })
+    withSQLConf(
+        SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
+        SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
+        SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
+      try {
+        graphExecution.start()
+        assert(
+          reported.await(60, TimeUnit.SECONDS),
+          "The run did not report after its stream's query thread raised a fatal error.")
+        assert(terminal.exists(_.terminalState == RunState.FAILED), s"The run reported $terminal.")
+        val levels = failureLevels(updateContext, "fatal_stream")
+        assert(levels == Seq(EventLevel.ERROR), s"The stream's FAILED levels: $levels")
+        val statuses = progressOf(updateContext, "fatal_stream")
+        assert(
+          statuses.count(_ == FlowStatus.STARTING) == 1,
+          s"The stream was started again after a fatal error: $statuses.")
+        val readerSkips = skipMessages(updateContext, "fatal_stream_reader")
+        assert(
+          readerSkips.exists(_.contains("SKIPPED due to upstream failure")),
+          s"The reader's SKIPPED messages: $readerSkips")
+      } finally {
+        graphExecution.stop()
+        FatalOffsetSourceProvider.offsetError = None
+      }
+    }
+  }
+
   test("a stop reaches every running flow when more flows run than the default limit") {
     // Each flow's stream holds in its UDF until the gate opens, so every flow is still running when
     // the stop starts. Each stream's stop is held inside its query, so a stop that has started
@@ -3193,3 +3252,50 @@ private class LinkageErrorTable(tableSchema: StructType) extends Table {
   override def schema(): StructType = tableSchema
   override def capabilities(): java.util.Set[TableCapability] = java.util.Set.of()
 }
+
+// scalastyle:off throwerror
+/**
+ * A V1 stream source whose offset read, which runs on the query thread, throws the error that
+ * `FatalOffsetSourceProvider.offsetError` holds.
+ */
+class FatalOffsetSourceProvider extends StreamSourceProvider {
+  override def sourceSchema(
+      sqlContext: SQLContext,
+      schema: Option[StructType],
+      providerName: String,
+      parameters: Map[String, String]): (String, StructType) =
+    (providerName, FatalOffsetSourceProvider.schema)
+
+  override def createSource(
+      sqlContext: SQLContext,
+      metadataPath: String,
+      schema: Option[StructType],
+      providerName: String,
+      parameters: Map[String, String]): Source = new FatalOffsetSource
+}
+
+private class FatalOffsetSource extends Source {
+  override def schema: StructType = FatalOffsetSourceProvider.schema
+
+  override def getOffset: Option[Offset] = {
+    FatalOffsetSourceProvider.offsetError.foreach(error => throw error)
+    None
+  }
+
+  override def stop(): Unit = {}
+
+  override def getBatch(start: Option[Offset], end: Offset): DataFrame =
+    throw new UnsupportedOperationException("Every offset read fails, so no batch is read.")
+
+  override def deserializeOffset(
+      json: String): org.apache.spark.sql.connector.read.streaming.Offset =
+    throw new UnsupportedOperationException("Every offset read fails, so no offset is read back.")
+}
+
+object FatalOffsetSourceProvider {
+  /** The error that every offset read throws once it is set. */
+  @volatile var offsetError: Option[Throwable] = None
+
+  val schema: StructType = StructType(Seq(StructField("value", LongType)))
+}
+// scalastyle:on throwerror
