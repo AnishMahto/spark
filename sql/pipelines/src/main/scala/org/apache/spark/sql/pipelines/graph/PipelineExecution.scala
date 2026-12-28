@@ -56,6 +56,9 @@ class PipelineExecution(context: PipelineUpdateContext) {
   /** Set by the first report, or by a dry run's end, so that the run reports at most once. */
   private val reported = new AtomicBoolean(false)
 
+  /** Counted down once the run's terminal event is delivered, or a dry run has ended. */
+  private val reportedLatch = new CountDownLatch(1)
+
   @volatile private var callbackFailure: Option[Throwable] = None
 
   /** [Visible for testing] Set once the run's graph exists. */
@@ -113,6 +116,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
       }
     } finally {
       reported.set(true)
+      reportedLatch.countDown()
     }
     callbackFailure.foreach(throw _)
   }
@@ -164,6 +168,14 @@ class PipelineExecution(context: PipelineUpdateContext) {
   /** Waits for the execution to complete. */
   private[sql] def awaitCompletion(): Unit = {
     graphExecution.foreach(_.awaitCompletion())
+  }
+
+  /**
+   * Waits for the run's terminal event to be delivered, with no timeout, as SDP's own report has
+   * none. A run that never started reports nothing, so there is nothing to wait for.
+   */
+  private[sql] def awaitReport(): Unit = {
+    if (started.get()) reportedLatch.await()
   }
 
   /**
@@ -300,6 +312,8 @@ class PipelineExecution(context: PipelineUpdateContext) {
     if (claimed) {
       try context.eventCallback(event) catch {
         case e if !Utils.isFatalError(e) => callbackFailure = Some(e)
+      } finally {
+        reportedLatch.countDown()
       }
     }
   }

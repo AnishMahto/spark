@@ -598,11 +598,18 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   }
 
   /**
-   * Requests the stop of every cached pipeline execution and removes each from the cache, as a
-   * session close does, without waiting for any stop.
+   * Stops every cached pipeline execution, and removes each once it has reported, so that a graph
+   * registers again only after its old run has ended. Used by tests, which need an open session.
    */
   def removeAllPipelineExecutions(): Unit = {
-    requestStopOfCachedPipelineExecutions()
+    val runs = pipelineExecutions.synchronized {
+      pipelineExecutions.asScala.toList
+    }
+    runs.foreach { case (graphId, context) =>
+      context.pipelineExecution.requestStop()
+      context.pipelineExecution.awaitReport()
+      pipelineExecutions.remove(graphId, context)
+    }
   }
 
   /**

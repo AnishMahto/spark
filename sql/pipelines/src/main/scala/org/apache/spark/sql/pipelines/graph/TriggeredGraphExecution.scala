@@ -503,8 +503,8 @@ class TriggeredGraphExecution(
           }
         })
       }
-      // Every stop is awaited before a fatal error is rethrown, so that no flow is still stopping
-      // when the run reports.
+      // Waits for each stop attempt's outcome before a fatal error is rethrown. A timed-out stream
+      // stop reports its failure while its query.stop() may still run.
       flowNames.zip(stops).map { case (flowName, stop) =>
         flowName -> Try(Uninterruptibles.getUninterruptibly(stop))
       }
