@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 import com.google.common.util.concurrent.Uninterruptibles
@@ -33,7 +34,6 @@ import org.apache.hadoop.fs.RawLocalFileSystem
 import org.apache.logging.log4j.Level
 import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.SparkContext
 import org.apache.spark.sql.{DataFrame, SQLContext}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability, TableProvider}
@@ -497,29 +497,38 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     )
   }
 
-  test("a failed attempt leaves no thread-local state on the thread that ran it") {
-    val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
-    val ec = ExecutionContext.fromExecutor(worker)
-    try {
-      // The worker starts before the tag is set, so it does not inherit the tag from this thread.
-      ThreadUtils.awaitResult(Future(())(ec), Duration(60, TimeUnit.SECONDS))
-      val failedTag = s"failed-run-${UUID.randomUUID()}"
-      spark.sparkContext.addJobTag(failedTag)
-      val attempt = try {
-        FlowExecution.completingFuture[Unit](spark) {
-          throw new IllegalStateException("The attempt failed.")
-        }(ec)
-      } finally {
-        spark.sparkContext.removeJobTag(failedTag)
-      }
-      assert(Try(ThreadUtils.awaitResult(attempt, Duration(60, TimeUnit.SECONDS))).isFailure)
-      val tagsAfter = ThreadUtils.awaitResult(
-        Future(Option(spark.sparkContext.getLocalProperty(SparkContext.SPARK_JOB_TAGS)))(ec),
-        Duration(60, TimeUnit.SECONDS))
-      assert(!tagsAfter.exists(_.contains(failedTag)), "The worker kept the failed attempt's tag.")
-    } finally {
-      worker.shutdownNow()
+  /** Runs one run whose only flow is a batch write that loads its table through `provider`. */
+  private def runBatchWriteWith(provider: Class[_], flowName: String): Unit = {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        flowName,
+        query = dfFlowFunc(spark.range(1).toDF()),
+        format = Option(provider.getName))
     }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    withSQLConf(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
+      updateContext.pipelineExecution.runPipeline()
+    }
+  }
+
+  test("two runs never share a flow thread") {
+    FirstRunTableProvider.threads.clear()
+    SecondRunTableProvider.threads.clear()
+    // The runs are sequential, so a pool shared between runs would hand the first run's idle
+    // thread to the second, and the sets below would overlap.
+    runBatchWriteWith(classOf[FirstRunTableProvider], "first_run_mv")
+    runBatchWriteWith(classOf[SecondRunTableProvider], "second_run_mv")
+
+    // Setup also loads the table, on the caller's thread, so only the loads on a run's pool count.
+    def flowThreads(loads: ConcurrentLinkedQueue[Thread]): Set[Thread] =
+      loads.asScala.filter(_.getName.startsWith("FlowExecution-")).toSet
+    val first = flowThreads(FirstRunTableProvider.threads)
+    val second = flowThreads(SecondRunTableProvider.threads)
+    assert(first.nonEmpty && second.nonEmpty, "A run's table load never ran on its flow pool.")
+    assert(first.intersect(second).isEmpty, "Two runs shared a flow thread.")
+    assert(
+      first.map(_.getName).intersect(second.map(_.getName)).isEmpty,
+      "Two runs' flow threads have the same name.")
   }
 
   test("a termination timeout too large to add to a clock reading does not run out at once") {
@@ -2559,6 +2568,45 @@ class HeldTableProvider extends TableProvider {
 object HeldTableProvider {
   /** Counted down, then awaited, by the next table load while it is set. */
   @volatile var hold: Option[(CountDownLatch, CountDownLatch)] = None
+}
+
+/**
+ * Records the thread that loads a batch write's table. The load runs in the write's body, on the
+ * pool of the run that owns the flow.
+ */
+abstract class ThreadRecordingTableProvider extends TableProvider {
+  protected def threads: ConcurrentLinkedQueue[Thread]
+
+  override def inferSchema(options: CaseInsensitiveStringMap): StructType =
+    throw new UnsupportedOperationException("The table's schema comes from its flow.")
+
+  override def supportsExternalMetadata(): Boolean = true
+
+  override def getTable(
+      schema: StructType,
+      partitioning: Array[Transform],
+      properties: java.util.Map[String, String]): Table = {
+    threads.add(Thread.currentThread())
+    new LinkageErrorTable(schema)
+  }
+}
+
+/** The table provider of the first run in a test that records two runs' threads. */
+class FirstRunTableProvider extends ThreadRecordingTableProvider {
+  override protected def threads: ConcurrentLinkedQueue[Thread] = FirstRunTableProvider.threads
+}
+
+object FirstRunTableProvider {
+  val threads = new ConcurrentLinkedQueue[Thread]()
+}
+
+/** The table provider of the second run in a test that records two runs' threads. */
+class SecondRunTableProvider extends ThreadRecordingTableProvider {
+  override protected def threads: ConcurrentLinkedQueue[Thread] = SecondRunTableProvider.threads
+}
+
+object SecondRunTableProvider {
+  val threads = new ConcurrentLinkedQueue[Thread]()
 }
 
 /** A table that reports the schema it was created with. */
