@@ -22,6 +22,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
 
 import scala.util.control.NonFatal
 
+import com.google.common.util.concurrent.Uninterruptibles
 import com.google.protobuf.{Timestamp => ProtoTimestamp}
 import io.grpc.stub.StreamObserver
 
@@ -157,21 +158,8 @@ class PipelineEventSender(
     if (isShutdown.compareAndSet(false, true)) {
       // Request a shutdown of the executor which waits for all tasks to complete
       executor.shutdown()
-      // Blocks until all tasks have completed execution after a shutdown request, with no timeout,
-      // since we want all events to be processed. An interrupt of the caller does not end the wait,
-      // since the request must not end before its queued events are sent, and it is restored after.
-      var interrupted = false
-      var terminated = false
-      while (!terminated) {
-        try {
-          terminated = executor.awaitTermination(
-            Long.MaxValue,
-            java.util.concurrent.TimeUnit.MILLISECONDS)
-        } catch {
-          case _: InterruptedException => interrupted = true
-        }
-      }
-      if (interrupted) Thread.currentThread().interrupt()
+      // The request must not end before its queued events are sent, so interrupts are ignored.
+      Uninterruptibles.awaitTerminationUninterruptibly(executor)
       // Summarize total drops at shutdown so drops suppressed by the throttle window are still
       // surfaced.
       val totalDropped = droppedEventCount.get()
