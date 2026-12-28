@@ -301,14 +301,13 @@ class TriggeredGraphExecution(
           }
         } catch {
           // A failure to start is the flow's failure, recorded here once, at ERROR even when a
-          // retry follows. An interrupt of the scheduling thread is recorded likewise and fails the
-          // run. Other failures, including I/O interrupts, are retried as on base.
+          // retry follows. Every throwable is one: an interrupt-type error need not come from an
+          // interrupt of this thread, and an interrupt of this thread is unsupported.
           case ex: Throwable =>
             // A query that started before this failure must not report RUNNING after its FAILED,
             // so the attempt's final event is decided first.
             flowExecutions.get(flowIdentifier).foreach(_.markFinalEventDecided())
             recordFailed(flowIdentifier, ex, failedToStart = true)
-            if (ex.isInstanceOf[InterruptedException]) throw ex
         }
       }
 

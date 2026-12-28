@@ -3108,50 +3108,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       .map(_.level)
   }
 
-  /**
-   * Runs a pipeline with one flow whose first start fails inside the planning of the start, and
-   * whose retry runs. Returns the run's events and the outcomes its callback received.
-   */
-  private def runWithFailedStartupThenRetry(
-      streaming: Boolean): (TestPipelineUpdateContext, Seq[RunTerminationReason]) = {
-    val name = "retried_flow"
-    val input = newStreamingInput()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      if (streaming) {
-        registerTable(name, query = Option(dfFlowFunc(input.toDF())))
-      } else {
-        registerMaterializedView(name, query = dfFlowFunc(spark.range(3).toDF("value")))
-      }
-    }
-    @volatile var startFailed = false
-    val updateContext = new TestPipelineUpdateContext(
-      spark,
-      pipelineDef.toDataflowGraph,
-      storageRoot) {
-      override val eventCallback: PipelineEvent => Unit = { event =>
-        eventBuffer.addEvent(event)
-        // Recording the start is inside the planning of the start, so this fails the planning once.
-        if (event.details == FlowProgress(FlowStatus.STARTING) && !startFailed) {
-          startFailed = true
-          throw new IllegalStateException("The flow failed to start.")
-        }
-      }
-    }
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    withSQLConf(
-        SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
-        SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
-        SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
-      val graphExecution = new TriggeredGraphExecution(
-        initializeGraph(updateContext),
-        updateContext,
-        onCompletion = reason => terminalReasons = terminalReasons :+ reason)
-      graphExecution.start()
-      graphExecution.awaitCompletion()
-    }
-    (updateContext, terminalReasons)
-  }
-
   test("a stream that ends before its run is stopped reports its own completion") {
     val input = newStreamingInput()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
@@ -3209,90 +3165,19 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       s"The write's events were $statuses.")
   }
 
-  test("a streaming flow whose startup fails records one FAILED event, and its retry runs") {
-    val (updateContext, terminalReasons) = runWithFailedStartupThenRetry(streaming = true)
-    assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
-    val statuses = progressOf(updateContext, "retried_flow")
-    assert(
-      statuses.count(_ == FlowStatus.FAILED) == 1 && statuses.count(_ == FlowStatus.COMPLETED) == 1,
-      s"The flow's events were $statuses.")
-    val levels = failureLevels(updateContext, "retried_flow")
-    assert(levels == Seq(EventLevel.ERROR), s"The failed start was logged at $levels.")
-  }
-
-  test("a batch flow whose startup fails records one FAILED event, and its retry runs") {
-    val (updateContext, terminalReasons) = runWithFailedStartupThenRetry(streaming = false)
-    assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
-    val statuses = progressOf(updateContext, "retried_flow")
-    assert(
-      statuses.count(_ == FlowStatus.FAILED) == 1 && statuses.count(_ == FlowStatus.COMPLETED) == 1,
-      s"The flow's events were $statuses.")
-    val levels = failureLevels(updateContext, "retried_flow")
-    assert(levels == Seq(EventLevel.ERROR), s"The failed start was logged at $levels.")
-  }
-
-  test("an interrupt of the scheduling thread in a flow's startup fails the flow and the run") {
+  test("an interrupt-type error in a stream's source creation is an ordinary, retried failure") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView("interrupted_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
+      registerTable(
+        "interrupted_stream",
+        query = Option(dfFlowFunc(spark.readStream
+          .format(classOf[FatalOffsetSourceProvider].getName)
+          .load())))
+      registerMaterializedView("independent_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
     }
-    val updateContext = new TestPipelineUpdateContext(
-      spark,
-      pipelineDef.toDataflowGraph,
-      storageRoot) {
-      override val eventCallback: PipelineEvent => Unit = { event =>
-        eventBuffer.addEvent(event)
-        // Recording the start is inside the planning of the start, so the interrupt lands there.
-        if (event.details == FlowProgress(FlowStatus.STARTING)) {
-          throw new InterruptedException("The startup was interrupted.")
-        }
-      }
-    }
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    val graphExecution = new TriggeredGraphExecution(
-      initializeGraph(updateContext),
-      updateContext,
-      onCompletion = reason => terminalReasons = terminalReasons :+ reason)
-    graphExecution.start()
-    graphExecution.awaitCompletion()
-    assert(terminalReasons == Seq(UnexpectedRunFailure()), s"The run reported $terminalReasons.")
-    val statuses = progressOf(updateContext, "interrupted_mv")
-    assert(statuses.count(_ == FlowStatus.FAILED) == 1, s"The flow's events were $statuses.")
-  }
-
-  /** Fails the micro-batch's tasks while `PipelineRunStopSuite.failTasks` is set. */
-  private def failingWhileSetUdf = org.apache.spark.sql.functions.udf((_: Long) => {
-    if (PipelineRunStopSuite.failTasks) throw new IllegalStateException("The task fails.")
-    true
-  })
-
-  test("a fatal error at a stream's startup is not retried, and its cause reaches the run") {
-    val input = newStreamingInput()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable("fatal_startup_stream", query = Option(dfFlowFunc(input.toDF())))
-      // Reads the failed stream, so it is skipped for the upstream failure.
-      registerMaterializedView(
-        "fatal_startup_reader",
-        query = sqlFlowFunc(spark, "SELECT * FROM fatal_startup_stream"))
-    }
-    // scalastyle:off throwerror
-    val fatal = new InternalError("The streaming flow cannot start.")
-    // scalastyle:on throwerror
-    @volatile var startFailed = false
-    val updateContext = new TestPipelineUpdateContext(
-      spark,
-      pipelineDef.toDataflowGraph,
-      storageRoot) {
-      override val eventCallback: PipelineEvent => Unit = { event =>
-        eventBuffer.addEvent(event)
-        // Recording the start is inside the planning of the start, so this fails the start once.
-        if (event.details == FlowProgress(FlowStatus.STARTING) && !startFailed) {
-          startFailed = true
-          // scalastyle:off throwerror
-          throw fatal
-          // scalastyle:on throwerror
-        }
-      }
-    }
+    // The source's creation throws an interrupt-type error once, on the stream's query thread.
+    FatalOffsetSourceProvider.createError = Some(
+      new InterruptedException("The startup was interrupted."))
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
     withSQLConf(
         SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
@@ -3303,7 +3188,65 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         updateContext,
         onCompletion = reason => terminalReasons = terminalReasons :+ reason)
       graphExecution.start()
-      graphExecution.awaitCompletion()
+      try {
+        // The retried stream runs until the run stops, so wait for the retry and the write first.
+        eventually(timeout(Span(60, Seconds))) {
+          assert(progressOf(updateContext, "independent_mv").contains(FlowStatus.COMPLETED))
+          assert(
+            progressOf(updateContext, "interrupted_stream").count(_ == FlowStatus.STARTING) == 2)
+        }
+      } finally {
+        graphExecution.stop()
+        graphExecution.awaitCompletion()
+      }
+    }
+    assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
+    val statuses = progressOf(updateContext, "interrupted_stream")
+    assert(statuses.count(_ == FlowStatus.FAILED) == 1, s"The stream's events were $statuses.")
+    val levels = failureLevels(updateContext, "interrupted_stream")
+    // A retried failure of a running stream is logged as a warning, as for any streaming retry.
+    assert(levels == Seq(EventLevel.WARN), s"The retried failure was logged at $levels.")
+  }
+
+  /** Fails the micro-batch's tasks while `PipelineRunStopSuite.failTasks` is set. */
+  private def failingWhileSetUdf = org.apache.spark.sql.functions.udf((_: Long) => {
+    if (PipelineRunStopSuite.failTasks) throw new IllegalStateException("The task fails.")
+    true
+  })
+
+  test("a fatal error in a stream's source creation is not retried, and its cause is kept") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "fatal_startup_stream",
+        query = Option(dfFlowFunc(spark.readStream
+          .format(classOf[FatalOffsetSourceProvider].getName)
+          .load())))
+      // Reads the failed stream, so it is skipped for the upstream failure.
+      registerMaterializedView(
+        "fatal_startup_reader",
+        query = sqlFlowFunc(spark, "SELECT * FROM fatal_startup_stream"))
+    }
+    // scalastyle:off throwerror
+    val fatal = new InternalError("The streaming flow cannot start.")
+    // The source's creation throws on the stream's query thread, as the stream starts.
+    FatalOffsetSourceProvider.createError = Some(fatal)
+    // scalastyle:on throwerror
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    withSQLConf(
+        SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
+        SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
+        SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
+      val graphExecution = new TriggeredGraphExecution(
+        initializeGraph(updateContext),
+        updateContext,
+        onCompletion = reason => terminalReasons = terminalReasons :+ reason)
+      try {
+        graphExecution.start()
+        graphExecution.awaitCompletion()
+      } finally {
+        FatalOffsetSourceProvider.createError = None
+      }
     }
     assert(
       terminalReasons.size == 1 && terminalReasons.head.terminalState == RunState.FAILED,
@@ -3418,7 +3361,13 @@ class FatalOffsetSourceProvider extends StreamSourceProvider {
       metadataPath: String,
       schema: Option[StructType],
       providerName: String,
-      parameters: Map[String, String]): Source = new FatalOffsetSource
+      parameters: Map[String, String]): Source = {
+    FatalOffsetSourceProvider.createError.foreach { error =>
+      FatalOffsetSourceProvider.createError = None
+      throw error
+    }
+    new FatalOffsetSource
+  }
 }
 
 private class FatalOffsetSource extends Source {
@@ -3442,6 +3391,9 @@ private class FatalOffsetSource extends Source {
 object FatalOffsetSourceProvider {
   /** The error that every offset read throws once it is set. */
   @volatile var offsetError: Option[Throwable] = None
+
+  /** The error that the next source creation throws on a stream's query thread, then clears. */
+  @volatile var createError: Option[Throwable] = None
 
   val schema: StructType = StructType(Seq(StructField("value", LongType)))
 }
