@@ -738,6 +738,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       updateContext.pipelineExecution.stopPipeline()
     }
     assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
+    val statuses = flowStatuses(updateContext)
+    assert(statuses.count(_ == FlowStatus.STOPPED) == 1, s"The flow ended as $statuses.")
     assert(spark.streams.active.isEmpty, s"Streams are still active: ${spark.streams.active.toSeq}")
   }
 

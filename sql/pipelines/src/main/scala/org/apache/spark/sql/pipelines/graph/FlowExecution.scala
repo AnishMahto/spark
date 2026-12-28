@@ -262,10 +262,9 @@ trait StreamingFlowExecution extends FlowExecution with Logging {
     super.stop()
     _streamingQuery.foreach { query =>
       val timeoutMs = spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
-      // A timeout too large for a finite duration waits without a bound.
-      val timeout =
-        if (timeoutMs > Long.MaxValue / 1000000L) Duration.Inf
-        else Duration(timeoutMs, TimeUnit.MILLISECONDS)
+      // Saturates at the longest finite wait, so a timeout too large for a finite duration still
+      // bounds the stop.
+      val timeout = Duration(TimeUnit.MILLISECONDS.toNanos(timeoutMs), TimeUnit.NANOSECONDS)
       ThreadUtils.awaitResult(
         Future {
           try {
