@@ -219,8 +219,9 @@ object GraphExecution extends Logging {
 
   /**
    * Represents that the `FlowExecution` failed with a fatal error, such as an out-of-memory error.
-   * The flow is not retried, and its downstream flows are skipped. The run is failed by the
-   * scheduling thread's outer handler, which does not use this reason.
+   * Like any non-retryable failure, the flow is not retried and its downstream flows are skipped,
+   * and the run's reason is the earliest such failure's, so this reason ends the run only when
+   * it is the earliest.
    */
   private case class FatalFlowError(
       cause: Throwable,

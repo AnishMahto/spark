@@ -146,7 +146,7 @@ class TriggeredGraphExecution(
             // A fatal error from the wind-down has reported the run already. Winding down again
             // would find no running flows and clear the flows that failed to stop.
             if (reportedOutcome.isEmpty) {
-              windDownAndReport(if (stopRequested) RunCanceled() else failureRunReason)
+              windDownAndReport(if (stopRequested) RunCanceled() else UnexpectedRunFailure())
             }
             throw e
         } finally {
@@ -301,13 +301,13 @@ class TriggeredGraphExecution(
           }
         } catch {
           // A failure to start is the flow's failure, recorded here once, at ERROR even when a
-          // retry follows. An interrupt or a fatal error is recorded likewise and fails the run.
+          // retry follows. An interrupt is recorded likewise and fails the run.
           case ex: Throwable =>
             // A query that started before this failure must not report RUNNING after its FAILED,
             // so the attempt's final event is decided first.
             flowExecutions.get(flowIdentifier).foreach(_.markFinalEventDecided())
             recordFailed(flowIdentifier, ex, failedToStart = true)
-            if (Utils.isFatalError(ex) || PipelineExecution.isInterruptType(ex)) throw ex
+            if (PipelineExecution.isInterruptType(ex)) throw ex
         }
       }
 
@@ -344,10 +344,6 @@ class TriggeredGraphExecution(
       case None => recordSuccess(flowIdentifier)
       case Some(e) =>
         recordFailed(flowIdentifier = flowIdentifier, e = e)
-        // A fatal error fails the run without a retry, as a fatal error from a flow's start does.
-        // The rethrow ends the loop, so no other flow starts, and the run is reported by the catch
-        // of the thread, or by the wind-down of a stop.
-        if (Utils.isFatalError(e)) throw e
     }
   }
 
@@ -595,17 +591,6 @@ class TriggeredGraphExecution(
     }
   }
 
-  /**
-   * The run's reason when it ends without a stop: the failure of a flow that stops the run, or an
-   * unexpected failure when no flow has one. A fatal error that a flow raised is one of them, so
-   * the scheduling thread's catch uses it as well.
-   */
-  private def failureRunReason: RunTerminationReason = {
-    TriggeredGraphExecution
-      .chooseRunTerminationReason(failureTracker.iterator)
-      .getOrElse(UnexpectedRunFailure())
-  }
-
   override def getRunTerminationReason: RunTerminationReason = {
     if (reportedOutcome.nonEmpty) {
       return reportedOutcome.get
@@ -616,7 +601,9 @@ class TriggeredGraphExecution(
       return RunCompletion()
     }
 
-    failureRunReason
+    TriggeredGraphExecution
+      .chooseRunTerminationReason(failureTracker.iterator)
+      .getOrElse(UnexpectedRunFailure())
   }
 }
 

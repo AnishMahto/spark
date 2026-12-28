@@ -2651,7 +2651,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a fatal error from a batch write's asynchronous body fails the run without a retry") {
+  test("a fatal error from a batch write fails its flow, and other flows keep running") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
         "fatal_write_mv",
@@ -2661,16 +2661,36 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       registerMaterializedView(
         "fatal_read_mv",
         query = sqlFlowFunc(spark, "SELECT * FROM fatal_write_mv"))
+      // Independent of the failed write, and held until the write's FAILED event.
+      registerMaterializedView(
+        "independent_mv",
+        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value")))))
     }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    resetGate()
+    // scalastyle:off throwerror
+    val fatal = new InternalError("The table provider cannot open a table.")
+    // scalastyle:on throwerror
+    val writeName = fullyQualifiedIdentifier("fatal_write_mv").unquotedString
+    val writeFailed = new CountDownLatch(1)
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.FAILED) &&
+          event.origin.flowName.contains(writeName)) {
+          writeFailed.countDown()
+        }
+      }
+    }
     @volatile var terminal: Option[RunTerminationReason] = None
     val reported = new CountDownLatch(1)
     val graph = initializeGraph(updateContext)
     // Creating the table has succeeded, so only the write's load of the table fails. The default
     // retry count is kept: a fatal error must not be retried.
     // scalastyle:off throwerror
-    LinkageErrorTableProvider.loadError =
-      Some(new InternalError("The table provider cannot open a table."))
+    LinkageErrorTableProvider.loadError = Some(fatal)
     // scalastyle:on throwerror
     val graphExecution = new TriggeredGraphExecution(
       graph,
@@ -2681,10 +2701,29 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       })
     try {
       graphExecution.start()
+      assert(writeFailed.await(60, TimeUnit.SECONDS), "The write's FAILED event did not arrive.")
+      // The independent flow completes only if the run keeps other flows running after the fatal
+      // error. A rethrow of the fatal error would stop it before it completes.
+      releaseGate()
       assert(
         reported.await(60, TimeUnit.SECONDS),
         "The run did not report after its write threw a fatal error.")
+      val independent = progressOf(updateContext, "independent_mv")
+      assert(
+        independent.contains(FlowStatus.COMPLETED),
+        s"The independent flow's statuses: $independent.")
       assert(terminal.exists(_.terminalState == RunState.FAILED), s"The run reported $terminal.")
+      // The run ends with the fatal write's failure as its reason, and the fatal error as its
+      // cause.
+      assert(
+        terminal.exists {
+          case QueryExecutionFailure(flowName, _, _) => flowName.endsWith("fatal_write_mv")
+          case _ => false
+        },
+        s"The run's reason was $terminal, not the fatal write's failure.")
+      assert(
+        terminal.flatMap(_.cause).contains(fatal),
+        s"The run's cause was ${terminal.flatMap(_.cause)}, not the fatal error.")
       // The write's FAILED event is at ERROR, and its reader is skipped for the upstream failure.
       val writeLevels = failureLevels(updateContext, "fatal_write_mv")
       assert(writeLevels == Seq(EventLevel.ERROR), s"The write's FAILED levels: $writeLevels")
@@ -2696,6 +2735,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         progressOf(updateContext, "fatal_write_mv").count(_ == FlowStatus.RUNNING) == 1,
         "The write was retried after a fatal error.")
     } finally {
+      releaseGate()
       graphExecution.stop()
       LinkageErrorTableProvider.loadError = None
     }
@@ -2888,12 +2928,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       graphExecution.start()
       graphExecution.awaitCompletion()
     }
-    // The run names the flow whose failure the scheduling thread ends with, as the normal end does.
-    terminalReasons match {
-      case Seq(QueryExecutionFailure(flowName, _, _)) =>
-        assert(flowName.endsWith("b_failing_mv"), s"The run named $flowName.")
-      case other => fail(s"The run reported $other.")
-    }
+    assert(terminalReasons == Seq(UnexpectedRunFailure()), s"The run reported $terminalReasons.")
     val skipMessages = updateContext.eventBuffer.getEvents
       .filter(_.details == FlowProgress(FlowStatus.SKIPPED))
       .map(_.message)
