@@ -2662,8 +2662,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     try {
       graphExecution.start()
       assert(writeFailed.await(60, TimeUnit.SECONDS), "The write's FAILED event did not arrive.")
-      // The gate, and the flow that reads it, complete only if the run keeps scheduling after the
-      // fatal error. A rethrow of the fatal error would stop the gate and start nothing after it.
+      // The reader starts only if the run keeps scheduling after the fatal error, so its
+      // completion shows that. A rethrow would stop the run before the reader starts.
       releaseGate()
       assert(
         reported.await(60, TimeUnit.SECONDS),
