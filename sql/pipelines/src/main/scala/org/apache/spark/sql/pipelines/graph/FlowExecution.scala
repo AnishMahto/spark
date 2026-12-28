@@ -219,13 +219,16 @@ object FlowExecution {
     // thread-local state, captured here, on the submitting thread.
     val threadLocals = SQLExecution.captureThreadLocals(spark)
     ec.execute(() => {
+      // runWith resets the worker's state only when its body returns, so the body's error is
+      // caught inside it, and the state is reset when the attempt fails.
       promise.complete(
-        try Success(threadLocals.runWith(body))
-        catch {
-          case e @ (_: Error | _: InterruptedException | _: ControlThrowable) =>
-            Failure(new SparkFatalException(e))
-          case e: Throwable => Failure(e)
-        })
+        threadLocals.runWith(
+          try Success(body)
+          catch {
+            case e @ (_: Error | _: InterruptedException | _: ControlThrowable) =>
+              Failure(new SparkFatalException(e))
+            case e: Throwable => Failure(e)
+          }))
     })
     promise.future
   }

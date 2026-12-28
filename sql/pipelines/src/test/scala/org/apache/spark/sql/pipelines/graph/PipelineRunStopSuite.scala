@@ -26,6 +26,7 @@ import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReferenc
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
+import scala.jdk.CollectionConverters._
 import scala.util.Try
 
 import com.google.common.util.concurrent.Uninterruptibles
@@ -34,6 +35,7 @@ import org.apache.logging.log4j.Level
 import org.mockito.Mockito
 import org.scalatest.time.{Seconds, Span}
 
+import org.apache.spark.SparkContext
 import org.apache.spark.sql.{DataFrame, SQLContext}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability, TableProvider}
@@ -710,28 +712,33 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   /**
-   * Gives every thread of the flow pool a job tag, as a thread that a Connect operation starts
-   * would have. Each task holds its thread until every task has started, so each thread takes one.
+   * Runs `f` on every thread of the flow pool, and returns the results, which must not be null.
+   * Each task holds its thread until every task has started, so each thread takes one.
    */
-  private def tagEveryPoolThread(tag: String): Unit = {
+  private def onEveryPoolThread[T](f: => T): Seq[T] = {
     val tasks = FlowExecution.threadPool.getPoolSize + 8
     val started = new CountDownLatch(tasks)
     val release = new CountDownLatch(1)
+    val results = new ConcurrentLinkedQueue[T]()
     (1 to tasks).foreach { _ =>
       FlowExecution.threadPool.execute { () =>
-        spark.sparkContext.addJobTag(tag)
+        results.add(f)
         started.countDown()
         release.await(60, TimeUnit.SECONDS)
       }
     }
     assert(started.await(60, TimeUnit.SECONDS), "The pool's threads did not all start.")
     release.countDown()
+    results.asScala.toSeq
   }
 
   test("a batch write does not carry a job tag that another run left on its pool thread") {
     resetGate()
     val tagOfOtherRun = s"other-run-${UUID.randomUUID()}"
-    tagEveryPoolThread(tagOfOtherRun)
+    onEveryPoolThread(spark.sparkContext.addJobTag(tagOfOtherRun))
+    awaitCondition("The pool's threads did not go idle.")(
+      FlowExecution.threadPool.getActiveCount == 0)
+    val workers = FlowExecution.threadPool.getPoolSize
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
         "blocked_mv",
@@ -741,17 +748,39 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
     assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The batch job never started.")
-    // The write belongs to this run, so cancelling the other run's tag leaves it running.
-    spark.sparkContext.cancelJobsWithTag(tagOfOtherRun)
+    // The write must run on a tagged worker, or the cancel below would not test the leak.
+    assert(
+      FlowExecution.threadPool.getPoolSize == workers,
+      "The write did not run on a tagged pool thread.")
+    // The write belongs to this run. The cancel's result lists the jobs it cancelled, once the
+    // scheduler has processed the cancel.
+    val cancelled = ThreadUtils.awaitResult(
+      spark.sparkContext.cancelJobsWithTagWithFuture(tagOfOtherRun, "test"),
+      Duration(60, TimeUnit.SECONDS))
+    assert(cancelled.isEmpty, s"The other run's cancel reached ${cancelled.size} job(s).")
     releaseGate()
     runner.join(60 * 1000)
     assert(!runner.isAlive, "The run did not return.")
     assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
-    // A retry would hide a cancelled attempt in the run's state, so the attempts are checked.
-    assert(
-      !progressOf(updateContext, "blocked_mv").contains(FlowStatus.FAILED),
-      "The write was cancelled by another run's job tag.")
     assert(runStates(updateContext) == Seq(RunState.COMPLETED), s"${runStates(updateContext)}")
+  }
+
+  test("a failed attempt leaves no thread-local state on the pool thread that ran it") {
+    val failedTag = s"failed-run-${UUID.randomUUID()}"
+    spark.sparkContext.addJobTag(failedTag)
+    val attempt = try {
+      FlowExecution.completingFuture[Unit](spark) {
+        throw new IllegalStateException("The attempt failed.")
+      }(ExecutionContext.fromExecutor(FlowExecution.threadPool))
+    } finally {
+      spark.sparkContext.removeJobTag(failedTag)
+    }
+    assert(Try(ThreadUtils.awaitResult(attempt, Duration(60, TimeUnit.SECONDS))).isFailure)
+    val tagsOnThreads = onEveryPoolThread(
+      Option(spark.sparkContext.getLocalProperty(SparkContext.SPARK_JOB_TAGS)))
+    assert(
+      !tagsOnThreads.flatten.exists(_.contains(failedTag)),
+      "A pool thread kept the failed attempt's job tag.")
   }
 
   test("a termination timeout too large to add to a clock reading does not run out at once") {
