@@ -343,10 +343,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val releaseStartup = new CountDownLatch(1)
     @volatile var startupInterrupted = false
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    @volatile var statusesAtReport: Seq[FlowStatus] = Nil
     val graphExecution = new TriggeredGraphExecution(
       initializeGraph(updateContext),
       updateContext,
-      onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+      onCompletion = reason => {
+        terminalReasons = terminalReasons :+ reason
+        statusesAtReport = progressOf(updateContext, "blocked_stream")
+      }) {
       override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
         startupEntered.countDown()
         // Held until the stop is requested, so the stop arrives during the startup.
@@ -364,6 +368,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       graphExecution.awaitCompletion()
 
       assert(!startupInterrupted, "The stop interrupted the flow's startup.")
+      // The flow is planned while the stop is requested, so it must end as STOPPED, once.
+      val statuses = progressOf(updateContext, "blocked_stream")
+      assert(statuses.last == FlowStatus.STOPPED, s"The flow recorded $statuses.")
+      assertFinalEvents(statusesAtReport, statuses)
       assert(
         terminalReasons.map(_.terminalState) == Seq(RunState.CANCELED),
         s"The run reported $terminalReasons instead of a cancellation."
@@ -1928,7 +1936,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(PipelineRunStopSuite.entered.getCount == 1L, "A flow's UDF ran.")
   }
 
-  test("a stop during setup waits for setup to reach a safe point, then ends the run as CANCELED") {
+  test("a stop during setup is observed at a safe point, and the run ends as CANCELED") {
     resetGate()
     val input = newStreamingInput()
     val setupEntered = new CountDownLatch(1)
@@ -1968,7 +1976,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a stop after the graph is published waits for the run, which starts no flow") {
+  test("a stop after the graph is published is observed before any flow starts") {
     resetGate()
     val input = newStreamingInput()
     val startEntered = new CountDownLatch(1)
@@ -2330,6 +2338,24 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(runStates(updateContext) == Seq(RunState.COMPLETED))
   }
 
+  test("a dry run that fails to resolve throws to its caller and reports no run event") {
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      new TestGraphRegistrationContext(spark) {
+        registerMaterializedView(
+          "unresolvable_mv",
+          query = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+            spark.table("missing_table").logicalPlan
+          })
+      }.toDataflowGraph,
+      storageRoot)
+
+    intercept[UnresolvedPipelineException] {
+      updateContext.pipelineExecution.dryRunPipeline()
+    }
+    assert(runStates(updateContext).isEmpty, s"The dry run reported ${runStates(updateContext)}.")
+  }
+
   test("an exception the CANCELED callback throws reaches the caller of startPipeline") {
     resetGate()
     val input = newStreamingInput()
@@ -2466,6 +2492,48 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         Thread.interrupted()
       }
       assert(!flowStatuses(updateContext).contains(FlowStatus.STARTING), s"$kind started a flow.")
+    }
+  }
+
+  test("a batch write that ends after the stop's deadline makes the run FAILED") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        "late_write_mv",
+        query = dfFlowFunc(spark.range(1).toDF()),
+        format = Option(classOf[HeldTableProvider].getName))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    @volatile var statusesAtReport: Seq[FlowStatus] = Nil
+    val loadEntered = new CountDownLatch(1)
+    val releaseLoad = new CountDownLatch(1)
+    withSQLConf(
+      SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0",
+      SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "1000") {
+      val graphExecution = new TriggeredGraphExecution(
+        initializeGraph(updateContext),
+        updateContext,
+        onCompletion = reason => {
+          terminalReasons = terminalReasons :+ reason
+          statusesAtReport = progressOf(updateContext, "late_write_mv")
+        })
+      // Armed after the graph is initialized, so only the write's load is held.
+      HeldTableProvider.hold = Some((loadEntered, releaseLoad))
+      try {
+        graphExecution.start()
+        assert(loadEntered.await(60, TimeUnit.SECONDS), "The write never loaded its table.")
+        awaitCondition("The write never started.")(
+          graphExecution.flowExecutions.get(fullyQualifiedIdentifier("late_write_mv")).isDefined)
+        stopAndAwait(graphExecution)
+
+        val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier("late_write_mv")))
+        assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
+        val statuses = progressOf(updateContext, "late_write_mv")
+        assert(statuses.last == FlowStatus.FAILED, s"The flow recorded $statuses.")
+        assertFinalEvents(statusesAtReport, statuses)
+      } finally {
+        releaseLoad.countDown()
+      }
     }
   }
 
@@ -3366,6 +3434,35 @@ class LinkageErrorTableProvider extends TableProvider {
 object LinkageErrorTableProvider {
   /** The error that a table load throws once it is set. */
   @volatile var loadError: Option[Throwable] = None
+}
+
+/**
+ * A table provider whose table load, once `HeldTableProvider.hold` is set, waits until the test
+ * releases it. A batch write loads its table before it submits any job, so a held load keeps the
+ * write running past a stop, and cancelling its jobs has no effect.
+ */
+class HeldTableProvider extends TableProvider {
+  override def inferSchema(options: CaseInsensitiveStringMap): StructType =
+    throw new UnsupportedOperationException("The table's schema comes from its flow.")
+
+  override def supportsExternalMetadata(): Boolean = true
+
+  override def getTable(
+      schema: StructType,
+      partitioning: Array[Transform],
+      properties: java.util.Map[String, String]): Table = {
+    HeldTableProvider.hold.foreach { case (entered, release) =>
+      HeldTableProvider.hold = None
+      entered.countDown()
+      release.await(20, TimeUnit.SECONDS)
+    }
+    new LinkageErrorTable(schema)
+  }
+}
+
+object HeldTableProvider {
+  /** Counted down, then awaited, by the next table load while it is set. */
+  @volatile var hold: Option[(CountDownLatch, CountDownLatch)] = None
 }
 
 /** A table that reports the schema it was created with. */
