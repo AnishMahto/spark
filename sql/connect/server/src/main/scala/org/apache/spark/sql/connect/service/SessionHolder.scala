@@ -411,60 +411,48 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       return
     }
 
-    // Each cached run is stopped and waited for before the cleanup below, which can block, so that
-    // no run starts flows or uses what the cleanup tears down. A run stays cached until its wait
-    // ends, so a removal that is still stopping it is waited for here too. A run whose stop fails
-    // is logged, and the cleanup proceeds. A timeout bounds graceful termination: once it runs out,
-    // the operation that timed out reports its own failure, and the owner's teardown still cleans
-    // up as much as it reasonably can. An interrupt of this thread ends the wait, and the interrupt
-    // is kept.
-    stopCachedPipelineExecutions()
-    // The cleanup below must not see an interrupt of this thread, which would cut it short. The
-    // interrupt is restored once the cleanup is done, so the cleanup carries on in full.
-    val interrupted = Thread.interrupted()
+    // Each cached run is asked to stop and is removed from the cache, without a wait: a run reports
+    // once its flows have stopped, and the cleanup below does not wait for any run.
+    requestStopOfCachedPipelineExecutions()
 
-    try {
-      // Note on the below notes about concurrency:
-      // While closing the session can potentially race with operations started on the session, the
-      // intended use is that the client session will get closed when it's really not used anymore,
-      // or that it expires due to inactivity, in which case there should be no races.
+    // Note on the below notes about concurrency:
+    // While closing the session can potentially race with operations started on the session, the
+    // intended use is that the client session will get closed when it's really not used anymore,
+    // or that it expires due to inactivity, in which case there should be no races.
 
-      // Clean up all artifacts.
-      // Note: there can be concurrent AddArtifact calls still adding something.
-      artifactManager.close()
+    // Clean up all artifacts.
+    // Note: there can be concurrent AddArtifact calls still adding something.
+    artifactManager.close()
 
-      // Clean up running streaming queries.
-      // Note: there can be concurrent streaming queries being started.
-      SparkConnectService.streamingSessionManager.cleanupRunningQueries(this, blocking = true)
-      streamingForeachBatchRunnerCleanerCache.cleanUpAll() // Clean up any streaming workers.
-      removeAllListeners() // removes all listener and stop python listener processes if necessary.
+    // Clean up running streaming queries.
+    // Note: there can be concurrent streaming queries being started.
+    SparkConnectService.streamingSessionManager.cleanupRunningQueries(this, blocking = true)
+    streamingForeachBatchRunnerCleanerCache.cleanUpAll() // Clean up any streaming workers.
+    removeAllListeners() // removes all listener and stop python listener processes if necessary.
 
-      // Clean up dataflow graphs
-      dataflowGraphRegistry.dropAllDataflowGraphs()
+    // Clean up dataflow graphs
+    dataflowGraphRegistry.dropAllDataflowGraphs()
 
-      // if there is a server side listener, clean up related resources
-      if (streamingServersideListenerHolder.isServerSideListenerRegistered) {
-        streamingServersideListenerHolder.cleanUp()
-      }
-
-      // Clean up all executions.
-      // After closedTimeMs is defined, SessionHolder.addExecuteHolder() will not allow new
-      // executions to be added for this session anymore. Because both
-      // SessionHolder.addExecuteHolder() and
-      // SparkConnectExecutionManager.removeAllExecutionsForSession() are executed under
-      // executionsLock, this guarantees that removeAllExecutionsForSession triggered here will
-      // remove all executions and no new executions will be added in the meanwhile.
-      SparkConnectService.executionManager.removeAllExecutionsForSession(this.key)
-
-      // Clean up ML cache (only if ML models were created)
-      mlCache.close()
-
-      session.cleanupPythonWorkerLogs()
-
-      eventManager.postClosed()
-    } finally {
-      if (interrupted) Thread.currentThread().interrupt()
+    // if there is a server side listener, clean up related resources
+    if (streamingServersideListenerHolder.isServerSideListenerRegistered) {
+      streamingServersideListenerHolder.cleanUp()
     }
+
+    // Clean up all executions.
+    // After closedTimeMs is defined, SessionHolder.addExecuteHolder() will not allow new
+    // executions to be added for this session anymore. Because both
+    // SessionHolder.addExecuteHolder() and
+    // SparkConnectExecutionManager.removeAllExecutionsForSession() are executed under
+    // executionsLock, this guarantees that removeAllExecutionsForSession triggered here will
+    // remove all executions and no new executions will be added in the meanwhile.
+    SparkConnectService.executionManager.removeAllExecutionsForSession(this.key)
+
+    // Clean up ML cache (only if ML models were created)
+    mlCache.close()
+
+    session.cleanupPythonWorkerLogs()
+
+    eventManager.postClosed()
   }
 
   /**
@@ -592,61 +580,28 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   }
 
   /**
-   * Requests the stop of every cached pipeline execution, then waits for each stop in turn. A run
-   * stays cached until the wait for it ends, so a caller that overlaps this one waits for the same
-   * run. An interrupt of the calling thread ends the wait for the remaining runs, which are removed
-   * as well, and the interrupt is kept.
+   * Requests the stop of every cached pipeline execution, and removes each from the cache. Nothing
+   * waits here: whoever asks for a stop waits for it, and a run reports once its flows have stopped.
+   * The snapshot and the closed check in cachePipelineExecution share one monitor, so a run either
+   * registers before the snapshot and is stopped, or fails because the close has begun.
    */
-  private def stopCachedPipelineExecutions(): Unit = {
-    // The snapshot and the closed check in cachePipelineExecution share one monitor, so a run
-    // either registers before the snapshot and is stopped, or fails because the close has begun.
+  private def requestStopOfCachedPipelineExecutions(): Unit = {
     val runs = pipelineExecutions.synchronized {
       pipelineExecutions.asScala.toList
     }
-    // Every stop is requested before any is waited for, so a slow or failing stop of one run does
-    // not delay or prevent the others.
-    runs.foreach { case (_, context) => context.pipelineExecution.requestStop() }
-    awaitPipelineStops(runs)
-  }
-
-  /**
-   * Waits for each run's stop in turn, so cleanup does not start while a run is still stopping.
-   * Each run has its own bounded wait, and is removed from the cache once that wait ends. An
-   * interrupt of the calling thread ends the remaining waits, removes those runs without a wait,
-   * and is kept.
-   */
-  private def awaitPipelineStops(runs: Seq[(String, PipelineUpdateContext)]): Unit = {
-    val pending = runs.iterator
-    var interrupted = false
-    try {
-      while (pending.hasNext) {
-        val (graphId, context) = pending.next()
-        try {
-          if (!interrupted) context.pipelineExecution.stopPipeline()
-        } catch {
-          case _: InterruptedException =>
-            Thread.currentThread().interrupt()
-            interrupted = true
-          case e: Throwable if !Utils.isFatalError(e) =>
-            logWarning("Failed to stop a pipeline execution.", e)
-        } finally {
-          // Only the snapshot's entry goes, so a run registered after the snapshot stays.
-          pipelineExecutions.remove(graphId, context)
-        }
-      }
-    } finally {
-      // A fatal error ends the waiting as an interrupt does, so the runs not yet reached go too.
-      pending.foreach { case (graphId, context) => pipelineExecutions.remove(graphId, context) }
+    runs.foreach { case (graphId, context) =>
+      context.pipelineExecution.requestStop()
+      // Only the snapshot's entry goes, so a run registered after the snapshot stays.
+      pipelineExecutions.remove(graphId, context)
     }
   }
 
   /**
-   * Stops all pipeline executions, and removes each one from the cache once the wait for it has
-   * ended. Only tests call this: a session close stops the cached runs itself, after it disables
-   * registration.
+   * Requests the stop of every cached pipeline execution and removes each from the cache, as a
+   * session close does, without waiting for any stop.
    */
   def removeAllPipelineExecutions(): Unit = {
-    stopCachedPipelineExecutions()
+    requestStopOfCachedPipelineExecutions()
   }
 
   /**

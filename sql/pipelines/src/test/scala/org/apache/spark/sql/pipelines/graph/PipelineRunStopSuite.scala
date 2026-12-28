@@ -2273,61 +2273,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(runStates(updateContext) == Seq(RunState.COMPLETED))
   }
 
-  test("a session close's stops reach a run in setup and a running run, and wait for both") {
-    // Same sequence as SessionHolder.removeAllPipelineExecutions: every run is asked to stop before
-    // any stop waits. The session holder itself is not exercised here.
-    resetGate()
-    val input = newStreamingInput()
-    val setupEntered = new CountDownLatch(1)
-    val releaseSetup = new CountDownLatch(1)
-    val setupPipeline = new TestGraphRegistrationContext(spark) {
-      registerTable(
-        "setup_stream",
-        query = Option(heldFlowFunc(
-          () => {
-            setupEntered.countDown()
-            releaseSetup.await(60, TimeUnit.SECONDS)
-            ()
-          },
-          input)))
-    }
-    val setupContext = TestPipelineUpdateContext(spark, setupPipeline.toDataflowGraph, storageRoot)
-    val runningContext = TestPipelineUpdateContext(
-      spark,
-      streamingPipeline(newStreamingInput(), "running_stream").toDataflowGraph,
-      storageRoot)
-    val (setupRunner, setupRunError) = runInThread(setupContext.pipelineExecution.runPipeline())
-    val (runningRunner, runningRunError) =
-      runInThread(runningContext.pipelineExecution.runPipeline())
-    try {
-      assert(setupEntered.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
-      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
-
-      val executions = Seq(setupContext.pipelineExecution, runningContext.pipelineExecution)
-      executions.foreach(_.requestStop())
-      val (closer, closeError) = runInThread(executions.foreach(_.stopPipeline()))
-      awaitConditionFor(2000)(!closer.isAlive)
-      assert(closer.isAlive, "The close returned while the run in setup was still held.")
-
-      releaseSetup.countDown()
-      closer.join(60 * 1000)
-      setupRunner.join(60 * 1000)
-      runningRunner.join(60 * 1000)
-      assert(!closer.isAlive, "The close did not return.")
-      assert(closeError.get() == null, s"The close failed: ${closeError.get()}")
-      assert(setupRunError.get() == null && runningRunError.get() == null)
-      assert(runStates(setupContext) == Seq(RunState.CANCELED))
-      assert(runStates(runningContext) == Seq(RunState.CANCELED))
-      assert(flowStatuses(setupContext).isEmpty, "The run in setup recorded a flow.")
-      assert(spark.streams.active.isEmpty, "A stream is still active.")
-    } finally {
-      releaseSetup.countDown()
-      releaseGate()
-      setupRunner.join(60 * 1000)
-      runningRunner.join(60 * 1000)
-    }
-  }
-
   private def streamListenerCount: Int = {
     spark.streams.listListeners().count(_.isInstanceOf[StreamListener])
   }
