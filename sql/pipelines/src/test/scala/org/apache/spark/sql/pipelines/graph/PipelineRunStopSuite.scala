@@ -1592,6 +1592,42 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("an interrupted resolution visits no flow after the interrupt") {
+    // A flow's task runs inside its submission on the caller's thread, so the interrupt that the
+    // first flow raises is seen by the loop's next check, before a second flow is submitted.
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      (1 to 3).foreach { i =>
+        registerMaterializedView(s"visited_$i", query = dfFlowFunc(spark.range(1).toDF()))
+      }
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val resolved = initializeGraph(updateContext)
+    val flowsVisited = new AtomicInteger()
+    val transformer = new DataflowGraphTransformer(resolved)
+    try {
+      val thrown = intercept[InterruptedException] {
+        transformer.transformDownNodes(
+          (node, _) => {
+            node match {
+              case _: ResolvedFlow =>
+                flowsVisited.incrementAndGet()
+                Thread.currentThread().interrupt()
+              case _ =>
+            }
+            Seq(node)
+          },
+          disableParallelism = true)
+      }
+      assert(thrown != null, "The interrupted resolution did not end.")
+      assert(
+        flowsVisited.get == 1,
+        s"The resolution visited ${flowsVisited.get} flows after its caller was interrupted.")
+    } finally {
+      Thread.interrupted()
+      transformer.close()
+    }
+  }
+
   test("a dry run stopped before it starts reports CANCELED without resolving the graph") {
     resetGate()
     val input = newStreamingInput()
