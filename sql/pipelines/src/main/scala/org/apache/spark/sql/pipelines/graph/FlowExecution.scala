@@ -352,12 +352,15 @@ class BatchTableWrite(
     // nanosecond count would overflow when added to a clock reading.
     val start = System.nanoTime()
     val timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-    // The write can submit a job after an earlier cancel, so one cancel is not enough.
-    while (write.exists(!_.isCompleted)) {
+    // The write can submit a job after an earlier cancel, so one cancel is not enough. The deadline
+    // is checked before completion, so a write that ends after the wait has run out still fails the
+    // stop: the flow is FAILED whether or not it stops later.
+    while (true) {
       val nanosLeft = timeoutNanos - (System.nanoTime() - start)
       if (nanosLeft < 0) {
         throw new TimeoutException(s"Failed to stop the write of flow $identifier.")
       }
+      if (!write.exists(!_.isCompleted)) return
       spark.sparkContext.cancelJobsWithTag(jobTag)
       Thread.sleep(math.max(math.min(100L, nanosLeft / 1000000L), 1L))
     }
