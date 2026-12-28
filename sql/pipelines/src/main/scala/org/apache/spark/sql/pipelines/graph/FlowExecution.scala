@@ -353,8 +353,8 @@ class BatchTableWrite(
     val start = System.nanoTime()
     val timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
     // The write can submit a job after an earlier cancel, so one cancel is not enough. The deadline
-    // is checked before completion, so a write that ends after the wait has run out still fails the
-    // stop: the flow is FAILED whether or not it stops later.
+    // is checked before completion: a write that SDP does not see end before the deadline fails the
+    // stop, whether or not it stops later.
     while (true) {
       val nanosLeft = timeoutNanos - (System.nanoTime() - start)
       if (nanosLeft < 0) {
