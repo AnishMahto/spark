@@ -22,7 +22,7 @@ import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeoutException, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
@@ -2548,46 +2548,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(resolutions.get() == 0, "The graph was resolved after the interrupt.")
     assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
     assert(spark.streams.active.isEmpty, "A stream started.")
-  }
-
-  test("an interrupt of the caller that lands as a run starts ends the run as CANCELED") {
-    // The interrupt lands when the flow is queued, after the run's graph is published and before
-    // its control thread starts. The run ends as a stop before any flow starts.
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView("queued_mv", query = dfFlowFunc(spark.range(3).toDF("value")))
-    }
-    val interruptOnQueued = new AtomicBoolean(true)
-    val updateContext = new TestPipelineUpdateContext(
-      spark,
-      pipelineDef.toDataflowGraph,
-      storageRoot) {
-      override def flowProgressEventLogger: FlowProgressEventLogger = {
-        new FlowProgressEventLogger(eventCallback = { event =>
-          val queued = event.details == FlowProgress(FlowStatus.QUEUED)
-          if (queued && interruptOnQueued.getAndSet(false)) Thread.currentThread().interrupt()
-          eventCallback(event)
-        })
-      }
-    }
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    val graphExecution = new TriggeredGraphExecution(
-      initializeGraph(updateContext),
-      updateContext,
-      onCompletion = reason => terminalReasons = terminalReasons :+ reason)
-    // The start runs on its own thread, so the interrupt is the starter's alone.
-    val (starter, starterError) = runInThread(graphExecution.start())
-    starter.join(60 * 1000)
-    assert(!starter.isAlive, "The start did not return.")
-    assert(starterError.get == null, s"The start threw ${starterError.get}.")
-    assert(!interruptOnQueued.get, "The flow was never queued, so the interrupt was not raised.")
-    graphExecution.awaitCompletion()
-    val expected = RunCanceled()
-    assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
-    assert(
-      graphExecution.getRunTerminationReason == expected,
-      s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
-    val statuses = progressOf(updateContext, "queued_mv")
-    assert(!statuses.contains(FlowStatus.STARTING), s"The flow started: $statuses.")
   }
 
   test("a checkpoint reset's interrupt-type I/O error, with no caller interrupt, fails the run") {

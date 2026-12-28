@@ -179,9 +179,6 @@ class TriggeredGraphExecution(
         }
       val thread = buildTopologicalExecutionThread()
       topologicalExecutionThread = Some(thread)
-      // A caller's interrupt that lands before the control thread starts is a stop, as it is at a
-      // stage boundary.
-      if (Thread.currentThread().isInterrupted) stop()
       thread.start()
     } catch {
       case e: Throwable =>
