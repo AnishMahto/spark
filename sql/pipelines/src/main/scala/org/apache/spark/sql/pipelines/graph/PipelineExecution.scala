@@ -23,6 +23,7 @@ import java.nio.channels.ClosedByInterruptException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
 
+import org.apache.spark.internal.Logging
 import org.apache.spark.sql.pipelines.common.RunState
 import org.apache.spark.sql.pipelines.logging.{
   ConstructPipelineEvent,
@@ -45,7 +46,7 @@ import org.apache.spark.util.Utils
  *
  * @param context The context for this pipeline update.
  */
-class PipelineExecution(context: PipelineUpdateContext) {
+class PipelineExecution(context: PipelineUpdateContext) extends Logging {
 
   /** Created with the run, so a stop recorded at any point is seen. */
   private val stopSignal = new CountDownLatch(1)
@@ -282,6 +283,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
       try Some(body) catch {
         case e: Throwable
             if !Utils.isFatalError(e) && (deferred || stopRequested || interruptedBy(e)) =>
+          logWarning("A setup step failed after the run was stopped; the run is CANCELED.", e)
           // The caller's interrupt, if it caused the failure, stays with the caller.
           if (interruptedBy(e)) Thread.currentThread().interrupt()
           cancel()
