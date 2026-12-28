@@ -129,4 +129,23 @@ class GraphExecutionSuite extends SparkFunSuite {
         currentNumTries = 1,
         maxAllowedRetries = 3) == GraphExecution.RetryFlowExecution)
   }
+
+  test("a stream's query failure without a cause keeps its own error") {
+    val wrapped = new StreamingQueryException(
+      queryDebugString = "",
+      cause = null,
+      startOffset = "",
+      endOffset = "",
+      errorClass = "STREAM_FAILED",
+      messageParameters = Map("id" -> "query-id", "runId" -> "run-id", "message" -> "failed"))
+    // The null cause must not replace the query's own error, which is retryable.
+    val failure = FlowExecution.failureCause(wrapped)
+    assert(failure eq wrapped, s"The query's own error was replaced by $failure.")
+    assert(
+      GraphExecution.determineFlowExecutionActionFromError(
+        ex = failure,
+        flowDisplayName = "flow_a",
+        currentNumTries = 1,
+        maxAllowedRetries = 3) == GraphExecution.RetryFlowExecution)
+  }
 }

@@ -203,7 +203,10 @@ object FlowExecution {
    */
   private[graph] def failureCause(error: Throwable): Throwable = error match {
     case wrapped: SparkFatalException => wrapped.throwable
-    case failed: StreamingQueryException if Utils.isFatalError(failed.getCause) => failed.getCause
+    // isFatalError treats null as fatal, so a query failure with no cause stays the failure.
+    case failed: StreamingQueryException
+        if failed.getCause != null && Utils.isFatalError(failed.getCause) =>
+      failed.getCause
     case other => other
   }
 
