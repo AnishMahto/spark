@@ -366,8 +366,11 @@ class BatchTableWrite(
       // Waits on the write itself, so its end is seen as soon as it happens. The wait is capped, so
       // the cancel is sent again for a write that submits a job after an earlier cancel.
       val wait = Duration(math.min(100000000L, nanosLeft), TimeUnit.NANOSECONDS)
-      try ThreadUtils.awaitReady(pending.get, wait)
-      catch { case _: TimeoutException => }
+      try {
+        // The write has ended within the deadline, so the stop is complete.
+        ThreadUtils.awaitReady(pending.get, wait)
+        return
+      } catch { case _: TimeoutException => }
     }
   }
 
