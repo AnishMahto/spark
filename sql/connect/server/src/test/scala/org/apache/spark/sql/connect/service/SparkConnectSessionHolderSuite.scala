@@ -970,6 +970,93 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       runningRunner.join(60 * 1000)
     }
   }
+  test("a removal from an open session returns only after the run reports") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    val storageRoot = "file://" + Files.createTempDirectory("removal-storage").toFile.getPath
+    val setupHeld = new CountDownLatch(1)
+    val releaseSetup = new CountDownLatch(1)
+    val setupGraph = batchGraph("removal_setup_table", () => {
+      setupHeld.countDown()
+      releaseSetup.await(60, TimeUnit.SECONDS)
+      spark.range(1).logicalPlan
+    })
+    val setupEvents = mutable.ArrayBuffer[PipelineEvent]()
+    val setupContext = new PipelineUpdateContextImpl(
+      setupGraph,
+      (e: PipelineEvent) => setupEvents.synchronized {
+        setupEvents += e
+      },
+      storageRoot = storageRoot)
+    sessionHolder.cachePipelineExecution("removal_graph", setupContext)
+
+    val (runner, runError) = runInThread(setupContext.pipelineExecution.runPipeline())
+    try {
+      assert(setupHeld.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
+      val removeError = new AtomicReference[Throwable]()
+      val remover = new Thread(() => {
+        try sessionHolder.removeAllPipelineExecutions()
+        catch { case e: Throwable => removeError.set(e) }
+      })
+      remover.setDaemon(true)
+      remover.start()
+      // The removal stops the run, and waits for its report, which setup delays.
+      remover.join(1000)
+      assert(remover.isAlive, "The removal returned before the run in setup reported.")
+
+      releaseSetup.countDown()
+      remover.join(60 * 1000)
+      assert(!remover.isAlive, "The removal did not return after the run reported.")
+      assert(removeError.get() == null, s"The removal failed: ${removeError.get()}")
+      val states = setupEvents.synchronized(setupEvents.toList).map(_.details).collect {
+        case RunProgress(state) => state
+      }
+      assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
+      assert(
+        sessionHolder.getPipelineExecution("removal_graph").isEmpty,
+        "The removed run is still cached.")
+    } finally {
+      releaseSetup.countDown()
+      runner.join(60 * 1000)
+    }
+  }
+
+  test("a removal of a dry run that failed to resolve returns") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.initializeSession()
+    val storageRoot = "file://" + Files.createTempDirectory("failed-dry-run").toFile.getPath
+    val failingGraph = batchGraph(
+      "removal_failing_table",
+      () => spark.table("removal_missing_table").logicalPlan)
+    val failingContext = new PipelineUpdateContextImpl(
+      failingGraph,
+      (_: PipelineEvent) => (),
+      storageRoot = storageRoot)
+    sessionHolder.cachePipelineExecution("failing_graph", failingContext)
+
+    // The dry run fails to resolve, so it throws to its caller.
+    val (dryRunner, dryRunError) =
+      runInThread(failingContext.pipelineExecution.dryRunPipeline())
+    dryRunner.join(60 * 1000)
+    assert(!dryRunner.isAlive, "The dry run did not return.")
+    assert(dryRunError.get() != null, "The dry run of a graph that fails to resolve did not throw.")
+
+    // A daemon thread, so a removal that never returns does not keep the test JVM alive.
+    val removeError = new AtomicReference[Throwable]()
+    val remover = new Thread(() => {
+      try sessionHolder.removeAllPipelineExecutions()
+      catch { case e: Throwable => removeError.set(e) }
+    })
+    remover.setDaemon(true)
+    remover.start()
+    remover.join(30 * 1000)
+    assert(!remover.isAlive, "The removal of a dry run that failed to resolve did not return.")
+    assert(removeError.get() == null, s"The removal failed: ${removeError.get()}")
+    assert(
+      sessionHolder.getPipelineExecution("failing_graph").isEmpty,
+      "The removed dry run is still cached.")
+  }
+
   test("Registering a pipeline run after its session closed fails, and does not cache it") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     sessionHolder.initializeSession()
