@@ -21,9 +21,9 @@ import java.io.InterruptedIOException
 import java.net.SocketTimeoutException
 import java.nio.channels.ClosedByInterruptException
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 
 import org.apache.spark.sql.pipelines.common.RunState
-import org.apache.spark.sql.pipelines.graph.PipelineExecution._
 import org.apache.spark.sql.pipelines.logging.{
   ConstructPipelineEvent,
   EventLevel,
@@ -50,25 +50,24 @@ class PipelineExecution(context: PipelineUpdateContext) {
   /** Created with the run, so a stop recorded at any point is seen. */
   private val stopSignal = new CountDownLatch(1)
 
-  /** Guards `lifecycle` and the publication of `graphExecution`. Never held while waiting. */
-  private val lock = new Object
-  private var lifecycle: Lifecycle = NotStarted
+  /** Set by the first call that starts the run. A run is single use. */
+  private val started = new AtomicBoolean(false)
+
+  /** Set by the first report, or by a dry run's end, so that the run reports at most once. */
+  private val reported = new AtomicBoolean(false)
 
   @volatile private var callbackFailure: Option[Throwable] = None
 
-  /** [Visible for testing] Published under `lock` once the run's graph exists. */
+  /** [Visible for testing] Set once the run's graph exists. */
   @volatile private[pipelines] var graphExecution: Option[TriggeredGraphExecution] = None
 
   private def stopRequested: Boolean = stopSignal.getCount == 0
 
   /**
-   * Records a stop and returns without waiting for the run. A running run moves to STOPPING, and
-   * the run reports once its flows have stopped; a caller that needs that report waits for it.
+   * Records a stop and returns without waiting. The run reports once its flows have stopped; a
+   * caller that needs that report waits for it.
    */
-  def requestStop(): Unit = lock.synchronized {
-    if (lifecycle == Running) lifecycle = Stopping
-    stopSignal.countDown()
-  }
+  def requestStop(): Unit = stopSignal.countDown()
 
   /**
    * Sets up the run and starts its graph execution thread. This function does not block on the
@@ -107,13 +106,13 @@ class PipelineExecution(context: PipelineUpdateContext) {
   def dryRunPipeline(): Unit = {
     enterRun()
     try {
-      for (_ <- stage(Initializing)(resolveGraph())) {
+      for (_ <- stage()(resolveGraph())) {
         // A pending interrupt of the caller is a stop, as it is at a stage boundary.
         if (Thread.currentThread().isInterrupted) requestStop()
         report(constructTerminationEvent(if (stopRequested) RunCanceled() else RunCompletion()))
       }
     } finally {
-      lock.synchronized { lifecycle = Done }
+      reported.set(true)
     }
     callbackFailure.foreach(throw _)
   }
@@ -201,12 +200,11 @@ class PipelineExecution(context: PipelineUpdateContext) {
     }
   }
 
-  /** Moves a run out of its initial phase. A run is single use, so a later run fails here. */
-  private def enterRun(): Unit = lock.synchronized {
-    if (lifecycle != NotStarted) {
+  /** Starts the run. A run is single use, so a second start fails here. */
+  private def enterRun(): Unit = {
+    if (!started.compareAndSet(false, true)) {
       throw new IllegalStateException("A pipeline execution runs at most once.")
     }
-    lifecycle = Initializing
   }
 
   /**
@@ -220,21 +218,25 @@ class PipelineExecution(context: PipelineUpdateContext) {
   private def runStages(): Unit = {
     val reset = context.fullRefreshTables.nonEmpty
     for {
-      resolved <- stage(Initializing) {
+      // Initializing
+      resolved <- stage() {
         val graph = resolveGraph()
         // Reject FILE columns that a table cannot store before any checkpoint is rolled.
         DatasetManager.validateFileTypeUsage(graph, context)
         graph
       }
-      _ <- if (reset) stage(Resetting)(State.reset(resolved, context)) else Some(())
-      initialized <- stage(SettingUpTables, check = !reset) {
+      // Resetting, for a full refresh only
+      _ <- if (reset) stage()(State.reset(resolved, context)) else Some(())
+      // SettingUpTables
+      initialized <- stage(check = !reset) {
         DatasetManager.materializeDatasets(resolved, context)
       }
-      _ <- stage(Running)(startGraph(initialized))
+      // Running
+      _ <- stage()(startGraph(initialized))
     } yield ()
   }
 
-  /** Publishes the run's graph under the lock, then starts it. */
+  /** Publishes the run's graph, then starts it. */
   private def startGraph(initialized: DataflowGraph): Unit = {
     val graph = new TriggeredGraphExecution(
       initialized,
@@ -242,23 +244,19 @@ class PipelineExecution(context: PipelineUpdateContext) {
       onCompletion = reason => report(constructTerminationEvent(reason)),
       stopSignal = stopSignal
     )
-    lock.synchronized { graphExecution = Some(graph) }
+    graphExecution = Some(graph)
     graph.start()
   }
 
   /**
-   * Enters a stage under the lock, then runs its body, unless a stop has been requested. A pending
-   * interrupt of the caller is a stop here. A stop ends the run as CANCELED, and so does a failure
-   * of the body after a stop has been requested, or one that the caller's interrupt cut short. Any
-   * other failure of the body propagates. `check` is false only at the one boundary without a stop
-   * check.
+   * Runs a stage's body, unless a stop has been requested. A pending interrupt of the caller is a
+   * stop here. A stop ends the run as CANCELED, and so does a failure of the body after a stop has
+   * been requested, or one that the caller's interrupt cut short. Any other failure of the body
+   * propagates. `check` is false only at the one boundary without a stop check.
    */
-  private def stage[T](next: Lifecycle, check: Boolean = true)(body: => T): Option[T] = {
-    val stopped = lock.synchronized {
-      lifecycle = next
-      if (check && Thread.currentThread().isInterrupted) requestStop()
-      check && stopRequested
-    }
+  private def stage[T](check: Boolean = true)(body: => T): Option[T] = {
+    if (check && Thread.currentThread().isInterrupted) requestStop()
+    val stopped = check && stopRequested
     if (stopped) {
       cancel()
       None
@@ -298,11 +296,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
 
   /** Reports the terminal event unless one was claimed, and keeps the callback's failure. */
   private def report(event: PipelineEvent): Unit = {
-    val claimed = lock.synchronized {
-      val first = lifecycle != Done
-      lifecycle = Done
-      first
-    }
+    val claimed = !reported.getAndSet(true)
     if (claimed) {
       try context.eventCallback(event) catch {
         case e if !Utils.isFatalError(e) => callbackFailure = Some(e)
@@ -320,18 +314,4 @@ object PipelineExecution {
     case io: InterruptedIOException => !io.isInstanceOf[SocketTimeoutException]
     case _ => false
   }
-
-
-  /**
-   * The stages of a run, named after the update stages of the reference engine, and changed only
-   * under the lock of its [[PipelineExecution]].
-   */
-  private sealed trait Lifecycle
-  private case object NotStarted extends Lifecycle
-  private case object Initializing extends Lifecycle
-  private case object Resetting extends Lifecycle
-  private case object SettingUpTables extends Lifecycle
-  private case object Running extends Lifecycle
-  private case object Stopping extends Lifecycle
-  private case object Done extends Lifecycle
 }
