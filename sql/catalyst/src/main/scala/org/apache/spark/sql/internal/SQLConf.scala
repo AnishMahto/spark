@@ -10946,10 +10946,9 @@ object SQLConf {
   val PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK = {
     buildConf("spark.sql.pipelines.timeoutMsForTerminationJoinAndLock")
       .internal()
-      .doc("Timeout in milliseconds for a wait on work that SDP cannot force to end: a flow's " +
-        "stop, and the resolution tasks in flight when the run's caller is interrupted. When a " +
-        "flow's stop runs out, the flow is FAILED and the run FAILED, and when the resolution " +
-        "wait runs out, the run still reports CANCELED, with a logged warning.")
+      .doc(
+        "Timeout in milliseconds for a wait on a flow's stop, which SDP cannot force to end. " +
+          "When a flow's stop runs out, the flow is FAILED and the run FAILED.")
       .version("4.1.0")
       .timeConf(TimeUnit.MILLISECONDS)
       .checkValue(v => v > 0L, "Termination timeout must be at least 1 millisecond.")

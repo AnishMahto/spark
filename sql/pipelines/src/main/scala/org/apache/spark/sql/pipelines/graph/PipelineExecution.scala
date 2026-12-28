@@ -155,9 +155,8 @@ class PipelineExecution(context: PipelineUpdateContext) extends Logging {
   private def resolveGraph(): DataflowGraph = {
     try {
       val sessionCaseSensitive = context.spark.sessionState.conf.caseSensitiveAnalysis
-      val interruptTimeoutMs = context.spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
       context.unresolvedGraph
-        .resolve(sessionCaseSensitive, interruptTimeoutMs)
+        .resolve(sessionCaseSensitive)
         .validate(sessionCaseSensitive)
     } catch {
       case e: UnresolvedPipelineException =>
