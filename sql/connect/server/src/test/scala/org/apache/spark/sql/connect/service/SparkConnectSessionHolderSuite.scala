@@ -903,14 +903,17 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     // The first run is held in setup, while its flow is being planned, before it changes anything.
     val setupHeld = new CountDownLatch(1)
     val releaseSetup = new CountDownLatch(1)
-    val setupGraph = batchGraph("setup_table", () => {
+    // The tables share the default database, so each run of this test names them uniquely: a table
+    // that an earlier run left behind would otherwise fail this run before its UDF runs.
+    val suffix = java.util.UUID.randomUUID().toString.replace("-", "")
+    val setupGraph = batchGraph(s"setup_table_$suffix", () => {
       setupHeld.countDown()
       releaseSetup.await(60, TimeUnit.SECONDS)
       spark.range(1).logicalPlan
     })
     // The second run is a batch flow whose UDF holds it while the run executes.
     val runningGraph = batchGraph(
-      "running_table",
+      s"running_table_$suffix",
       () => spark.range(3).select(PipelineRunHolds.blockingUdf(col("id"))).logicalPlan)
 
     val setupEvents = mutable.ArrayBuffer[PipelineEvent]()
