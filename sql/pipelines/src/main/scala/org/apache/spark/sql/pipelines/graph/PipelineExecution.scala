@@ -40,7 +40,8 @@ import org.apache.spark.util.Utils
  * A run is single use. It passes through the stages of an update and reports exactly one
  * terminal event, except that a dry run which fails to resolve throws to its caller and reports
  * none. A stop is checked when each stage starts, and a pending interrupt of the
- * caller counts as a stop. A stop from another thread then waits for `doneSignal`.
+ * caller counts as a stop. A stop from another thread is recorded by `requestStop`, which does not
+ * wait.
  *
  * @param context The context for this pipeline update.
  */
@@ -48,9 +49,6 @@ class PipelineExecution(context: PipelineUpdateContext) {
 
   /** Created with the run, so a stop recorded at any point is seen. */
   private val stopSignal = new CountDownLatch(1)
-
-  /** Counted down once the run has reported its terminal event. */
-  private val doneSignal = new CountDownLatch(1)
 
   /** Guards `lifecycle` and the publication of `graphExecution`. Never held while waiting. */
   private val lock = new Object
@@ -63,7 +61,10 @@ class PipelineExecution(context: PipelineUpdateContext) {
 
   private def stopRequested: Boolean = stopSignal.getCount == 0
 
-  /** Records a stop without waiting for it. A running run moves to STOPPING. */
+  /**
+   * Records a stop and returns without waiting for the run. A running run moves to STOPPING, and
+   * the run reports once its flows have stopped; a caller that needs that report waits for it.
+   */
   def requestStop(): Unit = lock.synchronized {
     if (lifecycle == Running) lifecycle = Stopping
     stopSignal.countDown()
@@ -77,7 +78,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
     enterRun()
     try runStages() catch {
       case e: Throwable =>
-        finishRun(failedEvent(e))
+        report(failedEvent(e))
         throw e
     }
   }
@@ -97,7 +98,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
         requestStop()
         graphExecution.foreach(_.awaitCompletionUninterruptibly())
         Thread.currentThread().interrupt()
-      case e: Throwable => finishRun(failedEvent(e))
+      case e: Throwable => report(failedEvent(e))
     }
     callbackFailure.foreach(throw _)
   }
@@ -113,7 +114,6 @@ class PipelineExecution(context: PipelineUpdateContext) {
       }
     } finally {
       lock.synchronized { lifecycle = Done }
-      doneSignal.countDown()
     }
     callbackFailure.foreach(throw _)
   }
@@ -201,31 +201,6 @@ class PipelineExecution(context: PipelineUpdateContext) {
     }
   }
 
-  /**
-   * Stops the pipeline execution, waiting up to the termination timeout for the run to report its
-   * outcome. Not called from the run's own event callbacks, since the report waits for them. A
-   * timeout bounds graceful termination: once it runs out, the operation that timed out reports its
-   * own failure, and the owner's teardown still cleans up as much as it reasonably can.
-   */
-  def stopPipeline(): Unit = {
-    // Whether the run is active, and the stop's record, are decided in one critical section, so a
-    // stop that finds the run active is always reported to it.
-    val (graph, wasActive) = lock.synchronized {
-      val active = lifecycle != NotStarted && doneSignal.getCount > 0
-      requestStop()
-      (graphExecution, active)
-    }
-    if (wasActive) {
-      graph match {
-        case Some(g) => g.awaitStopped()
-        case None => TriggeredGraphExecution.awaitDone(doneSignal, timeoutMs)
-      }
-    }
-  }
-
-  private def timeoutMs: Long =
-    context.spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
-
   /** Moves a run out of its initial phase. A run is single use, so a later run fails here. */
   private def enterRun(): Unit = lock.synchronized {
     if (lifecycle != NotStarted) {
@@ -265,8 +240,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
       initialized,
       context,
       onCompletion = reason => report(constructTerminationEvent(reason)),
-      stopSignal = stopSignal,
-      doneSignal = doneSignal
+      stopSignal = stopSignal
     )
     lock.synchronized { graphExecution = Some(graph) }
     graph.start()
@@ -318,7 +292,7 @@ class PipelineExecution(context: PipelineUpdateContext) {
 
   /** Ends the run as CANCELED on this thread, and raises any failure of its callback. */
   private def cancel(): Unit = {
-    finishRun(constructTerminationEvent(RunCanceled()))
+    report(constructTerminationEvent(RunCanceled()))
     callbackFailure.foreach(throw _)
   }
 
@@ -336,10 +310,6 @@ class PipelineExecution(context: PipelineUpdateContext) {
     }
   }
 
-  /** Reports the terminal event, then counts down `doneSignal`, even if reporting fails. */
-  private def finishRun(event: PipelineEvent): Unit = {
-    try report(event) finally doneSignal.countDown()
-  }
 }
 
 object PipelineExecution {

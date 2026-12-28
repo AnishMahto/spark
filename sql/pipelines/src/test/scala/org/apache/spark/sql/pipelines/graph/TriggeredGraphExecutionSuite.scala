@@ -593,6 +593,7 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
         ) == StreamState.RUNNING
       )
       graphExecution.stop()
+      graphExecution.awaitCompletion()
     }
     assert(
       getFlowsWithState(graphExecution, StreamState.SUCCESSFUL) == Set(

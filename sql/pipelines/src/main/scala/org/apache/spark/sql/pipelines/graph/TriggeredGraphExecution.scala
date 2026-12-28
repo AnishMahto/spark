@@ -22,7 +22,6 @@ import java.util.concurrent.{
   ConcurrentHashMap,
   CountDownLatch,
   Semaphore,
-  TimeoutException,
   TimeUnit
 }
 
@@ -50,15 +49,13 @@ import org.apache.spark.util.{Clock, SystemClock, ThreadUtils, Utils}
  * @param clock a clock used to determine the time of execution.
  * @param stopSignal counted down to stop the run. The control thread waits on it between polls,
  *                   so a stop wakes it rather than interrupting a query's startup.
- * @param doneSignal counted down once the run has reported its outcome.
  */
 class TriggeredGraphExecution(
     graphForExecution: DataflowGraph,
     env: PipelineUpdateContext,
     onCompletion: RunTerminationReason => Unit = _ => (),
     clock: Clock = new SystemClock(),
-    stopSignal: CountDownLatch = new CountDownLatch(1),
-    doneSignal: CountDownLatch = new CountDownLatch(1)
+    stopSignal: CountDownLatch = new CountDownLatch(1)
 ) extends GraphExecution(graphForExecution, env) {
 
   /**
@@ -94,7 +91,11 @@ class TriggeredGraphExecution(
 
   private def stopRequested: Boolean = stopSignal.getCount == 0
 
-  private[graph] def requestStop(): Unit = stopSignal.countDown()
+  /**
+   * Requests the stop of the run and returns without waiting for it. The control thread stops the
+   * flows and reports; a caller that needs the run to have stopped waits for the control thread.
+   */
+  override def stop(): Unit = stopSignal.countDown()
 
   @volatile private var flowsFailedToStop: Seq[TableIdentifier] = Nil
 
@@ -151,8 +152,6 @@ class TriggeredGraphExecution(
             throw e
         } finally {
           TriggeredGraphExecution.super.stop()
-          // A stop waiting for the run is released only once its listener is removed.
-          doneSignal.countDown()
         }
       }
     }
@@ -179,7 +178,7 @@ class TriggeredGraphExecution(
     super.start()
     // A caller's interrupt that lands before the control thread starts is a stop, as it is at a
     // stage boundary.
-    if (Thread.currentThread().isInterrupted) requestStop()
+    if (Thread.currentThread().isInterrupted) stop()
     try thread.start() catch {
       case e: Throwable =>
         super.stop()
@@ -562,30 +561,6 @@ class TriggeredGraphExecution(
     topologicalExecutionThread.foreach(Uninterruptibles.joinUninterruptibly)
   }
 
-  /**
-   * Stops the run and waits up to the termination timeout for the run to report its outcome.
-   * Not called from the run's own threads, which the report waits for.
-   */
-  override def stop(): Unit = {
-    // Read before the stop is requested, so a run that ends during this call is still waited for.
-    val wasActive = doneSignal.getCount > 0
-    requestStop()
-    if (wasActive) awaitStopped()
-  }
-
-  /**
-   * Waits for the report of a stop that found the run active, then rethrows a flow that failed to
-   * stop.
-   */
-  private[graph] def awaitStopped(): Unit = {
-    TriggeredGraphExecution.awaitDone(
-      doneSignal,
-      env.spark.sessionState.conf.timeoutMsForTerminationJoinAndLock)
-    if (flowsFailedToStop.nonEmpty) {
-      throw RunTerminationException(FailureStoppingFlow(flowsFailedToStop))
-    }
-  }
-
   override def getRunTerminationReason: RunTerminationReason = {
     if (reportedOutcome.nonEmpty) {
       return reportedOutcome.get
@@ -626,18 +601,6 @@ object TriggeredGraphExecution {
       case e: InterruptedException =>
         Thread.currentThread().interrupt()
         throw e
-    }
-  }
-
-  /**
-   * Waits for a run to report its outcome after a stop. Giving up leaves the run to report once its
-   * control thread, or its setup, reaches the stop. An interrupt ends the wait, and the caller
-   * keeps the interrupt.
-   */
-  private[graph] def awaitDone(doneSignal: CountDownLatch, timeoutMs: Long): Unit = {
-    val reported = keepingInterrupt(doneSignal.await(timeoutMs, TimeUnit.MILLISECONDS))
-    if (!reported) {
-      throw new TimeoutException("Failed to stop the update before the termination timeout.")
     }
   }
 

@@ -581,7 +581,8 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
 
   /**
    * Requests the stop of every cached pipeline execution, and removes each from the cache. Nothing
-   * waits here: whoever asks for a stop waits for it, and a run reports once its flows have stopped.
+   * waits here: whoever asks for a stop waits for it, and a run reports once its flows have
+   * stopped.
    * The snapshot and the closed check in cachePipelineExecution share one monitor, so a run either
    * registers before the snapshot and is stopped, or fails because the close has begun.
    */
