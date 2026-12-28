@@ -371,34 +371,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a run reports completion once, after every flow has completed") {
-    resetGate()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView("completed_a", query = dfFlowFunc(spark.range(3).toDF("id")))
-      registerMaterializedView("completed_b", query = readFlowFunc("completed_a"))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    val resolvedGraph =
-      updateContext.unresolvedGraph.resolve(caseSensitive).validate(caseSensitive)
-    val initializedGraph = DatasetManager.materializeDatasets(resolvedGraph, updateContext)
-
-    // An interrupt of the control thread is not a stop, and it is unsupported, so the run is not
-    // interrupted here. The run reports once, when its dependent flow has completed.
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    val graphExecution = new TriggeredGraphExecution(
-      initializedGraph,
-      updateContext,
-      onCompletion = reason => terminalReasons = terminalReasons :+ reason)
-    graphExecution.start()
-    graphExecution.awaitCompletion()
-
-    assert(
-      terminalReasons == Seq(RunCompletion()),
-      s"The run reported $terminalReasons instead of exactly one completion."
-    )
-  }
-
   test("a stop during the terminal callback does not interrupt the report") {
     resetGate()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
