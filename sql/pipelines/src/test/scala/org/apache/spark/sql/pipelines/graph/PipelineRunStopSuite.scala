@@ -1397,6 +1397,44 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("a fatal error in setup with a pending stop reports FAILED with its cause") {
+    resetGate()
+    val setupEntered = new CountDownLatch(1)
+    val releaseSetup = new CountDownLatch(1)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "fatal_setup_table",
+        query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+          setupEntered.countDown()
+          releaseSetup.await(60, TimeUnit.SECONDS)
+          // scalastyle:off throwerror
+          throw new InternalError("The flow failed to analyze.")
+          // scalastyle:on throwerror
+        }))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+    try {
+      assert(setupEntered.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
+      // The stop is pending when the fatal error is raised, so it must not turn the run CANCELED.
+      updateContext.pipelineExecution.requestStop()
+      releaseSetup.countDown()
+      runner.join(60 * 1000)
+      assert(!runner.isAlive, "The run did not return.")
+      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+      assert(runStates(updateContext) == Seq(RunState.FAILED), s"${runStates(updateContext)}")
+      val failed = updateContext.eventBuffer.getEvents.filter(
+        _.details == RunProgress(RunState.FAILED))
+      assert(
+        failed.exists(_.error.exists(_.isInstanceOf[InternalError])),
+        s"The FAILED event lost its cause: ${failed.map(_.error)}.")
+    } finally {
+      releaseSetup.countDown()
+      releaseGate()
+      runner.join(60 * 1000)
+    }
+  }
+
   test("a stop before a checkpoint reset leaves the checkpoints and tables unchanged") {
     resetGate()
     releaseGate()
@@ -1515,6 +1553,42 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       spark.conf.unset("fs.file.impl")
       spark.conf.unset("fs.file.impl.disable.cache")
       PipelineRunStopSuite.holdCheckpointMkdirs = None
+    }
+  }
+
+  test("an interrupt during resolution returns at once and submits no new task") {
+    resetGate()
+    // Resolution runs ten flows at once, so the eleventh flow waits for a slot that never frees.
+    val resolutionStarted = new AtomicInteger()
+    val releaseResolution = new CountDownLatch(1)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      (1 to 11).foreach { i =>
+        registerTable(
+          s"held_table_$i",
+          query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+            resolutionStarted.incrementAndGet()
+            releaseResolution.await(60, TimeUnit.SECONDS)
+            spark.range(1).logicalPlan
+          }))
+      }
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+    try {
+      awaitCondition("The ten resolution tasks never started.")(resolutionStarted.get == 10)
+      runner.interrupt()
+      // The run must not wait for the held tasks, which are released only after this check.
+      runner.join(10 * 1000)
+      assert(!runner.isAlive, "runPipeline waited for the held resolution tasks.")
+      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+      assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
+      assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
+      assert(
+        resolutionStarted.get == 10,
+        s"A resolution task started after the interrupt: ${resolutionStarted.get}.")
+    } finally {
+      releaseResolution.countDown()
+      runner.join(60 * 1000)
     }
   }
 
