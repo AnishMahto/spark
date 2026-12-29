@@ -40,6 +40,9 @@ object TriggeredGraphExecutionSuite {
    * serialized to executors.
    */
   @volatile var delayGate: CountDownLatch = new CountDownLatch(1)
+
+  /** Counted down by the delayed UDF when it reaches its gate, so a test knows a row is held. */
+  @volatile var delayEntered: CountDownLatch = new CountDownLatch(1)
 }
 
 class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession {
@@ -565,8 +568,10 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
 
     // The UDF holds until the stop interrupts it, so the flow stays RUNNING until the stop.
     TriggeredGraphExecutionSuite.delayGate = new CountDownLatch(1)
+    TriggeredGraphExecutionSuite.delayEntered = new CountDownLatch(1)
     val delayUDF = functions.udf((_: String) => {
-      TriggeredGraphExecutionSuite.delayGate.await(60, TimeUnit.SECONDS)
+      TriggeredGraphExecutionSuite.delayEntered.countDown()
+      ExecutionTest.awaitRelease(TriggeredGraphExecutionSuite.delayGate, "The delayed UDF's gate")
       true
     })
     spark.sql("CREATE TABLE src1 USING PARQUET AS SELECT * FROM RANGE(10)")
@@ -604,9 +609,13 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
           fullyQualifiedIdentifier("query_with_delay")
         ) == StreamState.RUNNING
       )
-      graphExecution.stop()
-      graphExecution.awaitCompletion()
     }
+    // The stop comes only once a row is held in the UDF, so the stop finds the work in progress.
+    assert(
+      TriggeredGraphExecutionSuite.delayEntered.await(60, TimeUnit.SECONDS),
+      "No row reached the delayed UDF.")
+    graphExecution.stop()
+    graphExecution.awaitCompletion()
     TriggeredGraphExecutionSuite.delayGate.countDown()
     assert(
       getFlowsWithState(graphExecution, StreamState.SUCCESSFUL) == Set(
