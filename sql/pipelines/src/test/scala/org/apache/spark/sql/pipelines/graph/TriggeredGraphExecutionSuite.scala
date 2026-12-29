@@ -1172,15 +1172,17 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
       plannedNames.size == 1,
       s"The scheduler planned ${plannedNames.size} flows after a stop.")
     assert(completions == Seq(RunCanceled()), s"The run ended as $completions.")
-    // A flow the stop kept from starting records SKIPPED once, and nothing else.
-    val skipped = updateContext.eventBuffer.getEvents
-      .filter(_.details == FlowProgress(FlowStatus.SKIPPED))
-      .flatMap(_.origin.flowName)
+    // A flow the stop kept from starting ends with SKIPPED as its only final event.
     val kept = resolvedGraph.resolvedFlows.map(_.displayName).filterNot(plannedNames.contains)
     assert(kept.size == 2, s"The stop kept ${kept.size} flows from starting.")
+    val finalStatuses: Set[FlowStatus] =
+      Set(FlowStatus.COMPLETED, FlowStatus.FAILED, FlowStatus.STOPPED, FlowStatus.SKIPPED)
     kept.foreach { name =>
-      val count = skipped.count(_ == name)
-      assert(count == 1, s"The flow $name recorded $count SKIPPED events.")
+      val finals = updateContext.eventBuffer.getEvents
+        .filter(_.origin.flowName.contains(name))
+        .map(_.details)
+        .collect { case FlowProgress(status) if finalStatuses(status) => status }
+      assert(finals == Seq(FlowStatus.SKIPPED), s"The flow $name ended with $finals.")
     }
   }
 }
