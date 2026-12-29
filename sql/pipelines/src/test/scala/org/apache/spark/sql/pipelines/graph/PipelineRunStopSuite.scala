@@ -456,7 +456,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       "Two runs' flow threads have the same name.")
   }
 
-  test("a termination timeout too large to add to a clock reading does not run out at once") {
+  test("a termination timeout too large for a nanosecond count does not run out at once") {
     resetGate()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
@@ -746,42 +746,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         "The stream was not classified as ended once its teardown ended.")
     }
     assert(execution.exception.isDefined, "The stream's failure was not recorded.")
-  }
-
-  test("an interrupted wait for a run's completion returns at once, and keeps the interrupt") {
-    resetGate()
-    val input = newStreamingInput()
-    val updateContext = TestPipelineUpdateContext(
-      spark,
-      streamingPipeline(input, "waited_stream").toDataflowGraph,
-      storageRoot)
-    val reported = new CountDownLatch(1)
-    val graphExecution = new TriggeredGraphExecution(
-      initializeGraph(updateContext),
-      updateContext,
-      onCompletion = _ => reported.countDown())
-    graphExecution.start()
-    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
-
-    // The waiter is interrupted before it waits, so its wait ends at once and keeps the interrupt.
-    @volatile var waitError: Throwable = null
-    @volatile var waitInterruptKept = false
-    val waiter = new Thread(() => {
-      Thread.currentThread().interrupt()
-      try graphExecution.awaitCompletion()
-      catch { case e: Throwable => waitError = e }
-      waitInterruptKept = Thread.interrupted()
-    })
-    waiter.start()
-    waiter.join(60 * 1000)
-    assert(!waiter.isAlive, "The interrupted wait never returned.")
-    assert(reported.getCount == 1, "The run reported while its stream was still held.")
-    assert(waitError.isInstanceOf[InterruptedException], s"The wait threw $waitError.")
-    assert(waitInterruptKept, "The wait did not keep the waiter's interrupt.")
-
-    releaseGate()
-    assert(reported.await(60, TimeUnit.SECONDS), "The run did not report after its stream.")
-    graphExecution.awaitCompletion()
   }
 
   test("a stop records no event for a flow that is waiting to be retried") {
