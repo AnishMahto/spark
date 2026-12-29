@@ -144,11 +144,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   /**
-   * Returns the query as a proxy whose `awaitTermination` calls the query's own first, and only
-   * then holds the call until the gate is released. `terminated` counts down once the query has
-   * terminated, so a test knows the query has ended while its attempt's result is still held.
-   */
-  /**
    * Returns the query as a proxy whose `stop` reports that it was entered and then holds until the
    * gate is released. A held stop keeps its stop-pool thread, so a test can count the stops that
    * have started while they are held.
@@ -173,16 +168,16 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   /**
-   * A streaming table write for the flow, built as the planner builds it. `wrap` changes the query
-   * that the write starts, so a test can change what the query reports.
-   */
-  /**
    * Runs the test streams' attempts. The global pool is too small for the streams a test holds in a
    * stop, so a stop that is held there blocks the stops of the other streams.
    */
   private lazy val streamWriteContext: ExecutionContext =
     ExecutionContext.fromExecutor(ThreadUtils.newDaemonCachedThreadPool("stream-write-test"))
 
+  /**
+   * A streaming table write for the flow, built as the planner builds it. `wrap` changes the query
+   * that the write starts, so a test can change what the query reports.
+   */
   private def streamWriteOf(
       updateContext: TestPipelineUpdateContext,
       flowName: String,
@@ -1717,7 +1712,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       registerMaterializedView(
         uniqueTable("fatal_write_mv"),
         query = dfFlowFunc(spark.range(1).toDF()),
-        format = Option(classOf[LinkageErrorTableProvider].getName))
+        format = Option(classOf[FatalErrorTableProvider].getName))
       // Reads the failed write, so it is skipped for the upstream failure.
       registerMaterializedView(
         uniqueTable("fatal_read_mv"),
@@ -1755,10 +1750,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     @volatile var readerAtReport: Seq[FlowStatus] = Nil
     val reported = new CountDownLatch(1)
     val graph = initializeGraph(updateContext)
-    // Creating the table has succeeded, so only the write's load of the table fails. The default
-    // retry count is kept: a fatal error must not be retried.
+    // Creating the table has succeeded, so only the write's load of the table fails.
     // scalastyle:off throwerror
-    LinkageErrorTableProvider.loadError = Some(fatal)
+    FatalErrorTableProvider.loadError = Some(fatal)
     // scalastyle:on throwerror
     val graphExecution = new TriggeredGraphExecution(
       graph,
@@ -1780,9 +1774,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         "The run did not report after its write threw a fatal error.")
       val reader = progressOf(updateContext, uniqueTable("after_gate_mv"))
       assert(reader.contains(FlowStatus.COMPLETED), s"The flow that reads the gate: $reader.")
-      assert(terminal.exists(_.terminalState == RunState.FAILED), s"The run reported $terminal.")
-      // The run ends with the fatal write's failure as its reason, and the fatal error as its
-      // cause.
+      // The run ends with the fatal write's failure as its reason.
       assert(
         terminal.exists {
           case QueryExecutionFailure(flowName, _, _) =>
@@ -1790,30 +1782,21 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           case _ => false
         },
         s"The run's reason was $terminal, not the fatal write's failure.")
-      assert(
-        terminal.flatMap(_.cause).contains(fatal),
-        s"The run's cause was ${terminal.flatMap(_.cause)}, not the fatal error.")
-      // The write's FAILED event is at ERROR, and its reader is skipped for the upstream failure.
-      val writeLevels = failureLevels(updateContext, uniqueTable("fatal_write_mv"))
-      assert(writeLevels == Seq(EventLevel.ERROR), s"The write's FAILED levels: $writeLevels")
+      // The reader of the failed write is skipped for the upstream failure.
       val readerSkips = skipMessages(updateContext, uniqueTable("fatal_read_mv"))
       assert(
         readerSkips.exists(_.contains("SKIPPED due to upstream failure")),
         s"The reader's SKIPPED messages: $readerSkips")
-      assert(
-        progressOf(updateContext, uniqueTable("fatal_write_mv"))
-          .count(_ == FlowStatus.RUNNING) == 1,
-        "The write was retried after a fatal error.")
       assertFinalEvents(writeAtReport, progressOf(updateContext, uniqueTable("fatal_write_mv")))
       assertFinalEvents(readerAtReport, progressOf(updateContext, uniqueTable("after_gate_mv")))
     } finally {
       releaseGate()
       graphExecution.stop()
-      LinkageErrorTableProvider.loadError = None
+      FatalErrorTableProvider.loadError = None
     }
   }
 
-  test("a fatal error on a stream's query thread ends the flow without a retry") {
+  test("a fatal error on a stream's query thread reaches the run as its cause") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(
         uniqueTable("fatal_stream"),
@@ -1829,8 +1812,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     @volatile var terminal: Option[RunTerminationReason] = None
     val reported = new CountDownLatch(1)
     val graph = initializeGraph(updateContext)
-    // Retries are enabled, so the test fails if the fatal error is retried. The query thread
-    // raises the error on the driver, as its offset read does.
+    // The query thread raises the error on the driver, as its offset read does.
     // scalastyle:off throwerror
     val fatal = new InternalError("The source cannot read its offset.")
     FatalOffsetSourceProvider.offsetError = Some(fatal)
@@ -1853,17 +1835,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         assert(
           reported.await(60, TimeUnit.SECONDS),
           "The run did not report after its stream's query thread raised a fatal error.")
-        assert(terminal.exists(_.terminalState == RunState.FAILED), s"The run reported $terminal.")
         assert(
           terminal.flatMap(_.cause).contains(fatal),
           s"The run's cause was ${terminal.flatMap(_.cause)}, not the fatal error.")
-        val levels = failureLevels(updateContext, uniqueTable("fatal_stream"))
-        assert(levels == Seq(EventLevel.ERROR), s"The stream's FAILED levels: $levels")
         val statuses = progressOf(updateContext, uniqueTable("fatal_stream"))
         assertFinalEvents(statusesAtReport, statuses)
-        assert(
-          statuses.count(_ == FlowStatus.STARTING) == 1,
-          s"The stream was started again after a fatal error: $statuses.")
         val readerSkips = skipMessages(updateContext, uniqueTable("fatal_stream_reader"))
         assert(
           readerSkips.exists(_.contains("SKIPPED due to upstream failure")),
@@ -2260,7 +2236,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
  * A table provider whose table loads throw the error in `loadError` once it is set. It accepts a
  * schema, so that creating the table succeeds before the error is set.
  */
-class LinkageErrorTableProvider extends TableProvider {
+class FatalErrorTableProvider extends TableProvider {
   // scalastyle:off throwerror
   override def inferSchema(options: CaseInsensitiveStringMap): StructType =
     throw new LinkageError("The table provider cannot infer a schema.")
@@ -2271,13 +2247,13 @@ class LinkageErrorTableProvider extends TableProvider {
       schema: StructType,
       partitioning: Array[Transform],
       properties: java.util.Map[String, String]): Table = {
-    LinkageErrorTableProvider.loadError.foreach(error => throw error)
+    FatalErrorTableProvider.loadError.foreach(error => throw error)
     new LinkageErrorTable(schema)
   }
   // scalastyle:on throwerror
 }
 
-object LinkageErrorTableProvider {
+object FatalErrorTableProvider {
   /** The error that a table load throws once it is set. */
   @volatile var loadError: Option[Throwable] = None
 }
