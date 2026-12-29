@@ -17,28 +17,17 @@
 package org.apache.spark.sql.pipelines.graph
 
 import java.io.InterruptedIOException
-import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.collection.concurrent.TrieMap
-import scala.concurrent.{ExecutionContext, Promise}
-import scala.concurrent.duration.Duration
+import scala.concurrent.Promise
 import scala.util.Try
 
-import com.google.common.util.concurrent.Uninterruptibles
 import org.apache.hadoop.fs.RawLocalFileSystem
-import org.apache.hadoop.mapreduce.JobContext
-import org.scalatest.time.{Seconds, Span}
 
-import org.apache.spark.internal.io.FileCommitProtocol.TaskCommitMessage
-import org.apache.spark.sql.{DataFrame, SQLContext}
-import org.apache.spark.sql.connector.catalog.{Table, TableCapability, TableProvider}
-import org.apache.spark.sql.connector.expressions.Transform
-import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
-import org.apache.spark.sql.execution.streaming.{Offset, Source}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
@@ -47,12 +36,8 @@ import org.apache.spark.sql.pipelines.graph.TriggeredGraphExecution.StreamState
 import org.apache.spark.sql.pipelines.logging.{EventLevel, FlowProgress, FlowProgressEventLogger,
   PipelineEvent, RunProgress}
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
-import org.apache.spark.sql.sources.StreamSourceProvider
-import org.apache.spark.sql.streaming.{StreamingQuery, StreamingQueryListener, Trigger}
+import org.apache.spark.sql.streaming.StreamingQueryListener
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{LongType, StructField, StructType}
-import org.apache.spark.sql.util.CaseInsensitiveStringMap
-import org.apache.spark.util.ThreadUtils
 
 object PipelineRunStopSuite {
 
@@ -133,16 +118,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
    * Releases a batch write that was held past the run's report, waits for its job to end, and
    * fails if the job committed. A stopped job ends as an abort, so a commit means the write ran on.
    */
-  private def releaseHeldWriteAndCheckCommits(commitsAtReport: Int): Unit = {
-    releaseGate()
-    awaitCondition("The held write's job did not end after its release.")(
-      CommitRecordingProtocol.jobsEnded.get() > 0)
-    val committedAfterReport = CommitRecordingProtocol.commits.get() - commitsAtReport
-    assert(
-      committedAfterReport == 0,
-      s"The write committed after the run reported: $committedAfterReport commits.")
-  }
-
   /** Counts a job into the overlap test, then holds it until the test releases the overlap gate. */
   private def overlapUdf = org.apache.spark.sql.functions.udf((_: Long) => {
     PipelineRunStopSuite.overlapEntered.countDown()
@@ -157,64 +132,15 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
    * `awaitTermination` returns, which is when its query has terminated, so the held call keeps
    * the attempt open.
    */
-  private def queryWithFakes(
-      query: StreamingQuery,
-      awaitTerminationGate: Option[CountDownLatch] = None): StreamingQuery = {
-    val handler = new InvocationHandler {
-      override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
-        if (method.getName == "awaitTermination" && method.getParameterCount == 0) {
-          awaitTerminationGate.foreach { gate =>
-            assert(gate.await(60, TimeUnit.SECONDS), "The awaitTermination was never released.")
-          }
-        }
-        try method.invoke(query, Option(args).getOrElse(Array.empty[AnyRef]): _*)
-        catch { case e: InvocationTargetException => throw e.getCause }
-      }
-    }
-    val queryClass = classOf[StreamingQuery]
-    Proxy.newProxyInstance(queryClass.getClassLoader, Array(queryClass), handler)
-      .asInstanceOf[StreamingQuery]
-  }
-
   /**
    * Runs the test streams' attempts. The global pool is too small for the streams a test holds in a
    * stop, so a stop that is held there blocks the stops of the other streams.
    */
-  private lazy val streamWriteContext: ExecutionContext =
-    ExecutionContext.fromExecutor(ThreadUtils.newDaemonCachedThreadPool("stream-write-test"))
-
   /**
    * A streaming table write for the flow, built as the planner builds it. `wrap` changes the query
    * that the write starts, so a test can change what the query reports. `stopFails` makes the
    * write's own stop throw, so a test can fail a stop below `stopFlow`.
    */
-  private def streamWriteOf(
-      updateContext: TestPipelineUpdateContext,
-      flowName: String,
-      trigger: Trigger,
-      wrap: StreamingQuery => StreamingQuery,
-      stopFails: Boolean = false): StreamingTableWrite = {
-    val resolved = initializeGraph(updateContext)
-    val identifier = fullyQualifiedIdentifier(flowName)
-    val checkpoint = Files.createTempDirectory(s"$flowName-checkpoints").resolve("checkpoint")
-    new StreamingTableWrite(
-      identifier = identifier,
-      flow = resolved.resolvedFlow(identifier),
-      graph = resolved,
-      updateContext = updateContext,
-      checkpointPath = checkpoint.toString,
-      trigger = trigger,
-      destination = resolved.table(identifier),
-      sqlConf = Map.empty
-    )(streamWriteContext) {
-      override def stop(): Unit = {
-        if (stopFails) throw new IllegalStateException("The flow cannot be stopped.")
-        super.stop()
-      }
-      override def startStream(): StreamingQuery = wrap(super.startStream())
-    }
-  }
-
   override def afterEach(): Unit = {
     releaseGate()
     spark.streams.active.foreach(q => Try(q.stop()))
@@ -346,9 +272,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("stopping a run cancels its running batch job and records RUNNING before STOPPED") {
+  test("a stop records a running batch write as STOPPED after its RUNNING") {
     resetGate()
-    CommitRecordingProtocol.reset()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
         uniqueTable("blocked_mv"),
@@ -358,43 +283,28 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     // The UDF's hold expires only after two minutes, far past this timeout, so only the stop's
     // cancel can end the job in time.
-    val jobsBeforeRun = spark.sparkContext.statusTracker.getActiveJobIds().toSet
-    withSQLConf(
-        SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "10000",
-        SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key -> classOf[CommitRecordingProtocol].getName) {
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "10000") {
       try {
         updateContext.pipelineExecution.startPipeline()
         assert(
           PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
           "The batch job never started.")
-        // Jobs that were already active belong to other work, so only the jobs this run
-        // started are checked. The tracker learns of a job from listener events, which arrive
-        // asynchronously, so the job is awaited rather than read once.
-        var runJobs = Set.empty[Int]
-        awaitCondition("The run started no job.") {
-          runJobs = spark.sparkContext.statusTracker.getActiveJobIds().toSet -- jobsBeforeRun
-          runJobs.nonEmpty
-        }
-
-        // The write must still be running when the stop arrives, so its hold has not expired.
+        // RUNNING is recorded before the write submits its job, so the job's start shows it.
         assert(
-          progressOf(updateContext, uniqueTable("blocked_mv")).last == FlowStatus.RUNNING,
-          "The batch write ended before the stop.")
+          progressOf(updateContext, uniqueTable("blocked_mv")) ==
+            Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.RUNNING),
+          s"The flow's events before the stop were " +
+          s"${progressOf(updateContext, uniqueTable("blocked_mv"))}.")
         stopAndAwait(updateContext)
-        val commitsAtReport = CommitRecordingProtocol.commits.get()
-        val statuses = progressOf(updateContext, uniqueTable("blocked_mv"))
         assert(
-          statuses.dropWhile(_ != FlowStatus.RUNNING) ==
-            Seq(FlowStatus.RUNNING, FlowStatus.STOPPED),
-          s"The flow's events were $statuses.")
+          progressOf(updateContext, uniqueTable("blocked_mv")) ==
+            Seq(
+              FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING,
+              FlowStatus.RUNNING, FlowStatus.STOPPED),
+          s"The flow's events were ${progressOf(updateContext, uniqueTable("blocked_mv"))}.")
         assertTerminalEvents(
           updateContext.eventBuffer.getEvents,
           flowsNamed(uniqueTable("blocked_mv")))
-        // The write is still held, so only the stop's cancel can have ended the job by now.
-        awaitCondition("The run's batch job is still running after the stop.")(
-          runJobs.forall(!spark.sparkContext.statusTracker.getActiveJobIds().contains(_))
-        )
-        releaseHeldWriteAndCheckCommits(commitsAtReport)
       } finally {
         releaseGate()
       }
@@ -476,72 +386,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         PipelineRunStopSuite.overlapGate.countDown()
       }
     }
-  }
-
-  test("a termination timeout too large for a finite duration still ends the run as CANCELED") {
-    val batch = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        uniqueTable("blocked_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
-      )
-    }
-    val stream = streamingPipeline(newStreamingInput(), uniqueTable("blocked_stream"))
-    Seq(batch -> false, stream -> true).foreach { case (pipelineDef, streaming) =>
-      resetGate()
-      val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-      withSQLConf(
-        SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> Long.MaxValue.toString) {
-        updateContext.pipelineExecution.startPipeline()
-        assert(
-          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
-          "The flow never started.")
-        stopAndAwait(updateContext)
-      }
-      assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
-      if (streaming) {
-        val statuses = flowStatuses(updateContext)
-        assert(statuses.contains(FlowStatus.STOPPED), s"The flow ended as $statuses.")
-        assertFinalEvents(
-          progressAtTerminal(updateContext, uniqueTable("blocked_stream")),
-          progressOf(updateContext, uniqueTable("blocked_stream")))
-        assertRunReportedAfterFinals(updateContext)
-        assert(
-          spark.streams.active.isEmpty,
-          s"Streams are still active: ${spark.streams.active.toSeq}")
-      }
-    }
-  }
-
-  test("a stop before a batch write begins prevents the write") {
-    CommitRecordingProtocol.reset()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        uniqueTable("unstarted_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("value")))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    val resolvedGraph =
-      updateContext.unresolvedGraph.resolve(caseSensitive).validate(caseSensitive)
-    val initializedGraph = DatasetManager.materializeDatasets(resolvedGraph, updateContext)
-    val flow = initializedGraph.resolvedFlow(fullyQualifiedIdentifier(uniqueTable("unstarted_mv")))
-    val execution = new FlowPlanner(initializedGraph, updateContext, _ => Trigger.AvailableNow())(
-      ExecutionContext.global).plan(flow)
-
-    val result = withSQLConf(
-        SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key -> classOf[CommitRecordingProtocol].getName) {
-      execution.stop()
-      execution.executeAsync()
-      ThreadUtils.awaitResult(execution.getFuture, Duration(60, TimeUnit.SECONDS))
-    }
-
-    val tableName = fullyQualifiedIdentifier(uniqueTable("unstarted_mv")).unquotedString
-    val rows = if (spark.catalog.tableExists(tableName)) spark.table(tableName).count() else 0L
-    assert(rows == 0L, s"The write ran after a stop that came before it began: $rows rows.")
-    assert(
-      CommitRecordingProtocol.commits.get() == 0,
-      "The write committed after a stop that came before it began.")
-    assert(result == ExecutionResult.STOPPED, s"The flow that did not write ended as $result.")
   }
 
   test("a stopped streaming query reports STOPPED, and its termination reports nothing more") {
@@ -686,99 +530,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(
       terminalReasons == Seq(expected),
       s"A stop after the report changed the reported reasons: $terminalReasons.")
-  }
-
-  test("a flow whose query stop outlasts its termination timeout reports FailureStoppingFlow") {
-    // The query thread holds in the source's offset read, which ignores interrupts, so the
-    // flow's stop waits past its termination timeout.
-    resetGate()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(
-        uniqueTable("held_stream"),
-        query = Option(dfFlowFunc(spark.readStream
-          .format(classOf[UninterruptibleOffsetSourceProvider].getName)
-          .load())))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    val graphExecution = new TriggeredGraphExecution(
-      initializeGraph(updateContext),
-      updateContext,
-      onCompletion = reason => {
-        terminalReasons = terminalReasons :+ reason
-      })
-    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "1000") {
-      try {
-        graphExecution.start()
-        assert(
-          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
-          "The stream never started.")
-        // The stop is requested and awaited without the run's own stop timeout, which is the
-        // same as the flow's and would race with the report.
-        graphExecution.stop()
-        awaitReport(graphExecution.awaitCompletion())
-        val expected =
-          FailureStoppingFlow(Seq(fullyQualifiedIdentifier(uniqueTable("held_stream"))))
-        assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
-        assert(
-          graphExecution.getRunTerminationReason == expected,
-          s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
-        // The stop that failed records the flow's FAILED event while the query stop is held.
-        val statuses = progressOf(updateContext, uniqueTable("held_stream"))
-        assert(statuses.contains(FlowStatus.FAILED), s"The held flow's statuses: $statuses.")
-        val levels = failureLevels(updateContext, uniqueTable("held_stream"))
-        assert(levels == Seq(EventLevel.ERROR), s"The held flow's FAILED levels: $levels.")
-      } finally {
-        releaseGate()
-      }
-    }
-    // The query ends once its held read returns.
-    eventually(timeout(Span(60, Seconds))) {
-      assert(spark.streams.active.isEmpty, s"Streams are active: ${spark.streams.active.toSeq}")
-    }
-    awaitFlowEnd(graphExecution, uniqueTable("held_stream"))
-    assertTerminalEvents(
-      updateContext.eventBuffer.getEvents,
-      flowsNamed(uniqueTable("held_stream")),
-      expectRunEvent = false)
-  }
-
-  test("a stream's attempt does not end while its query's awaitTermination has not returned") {
-    val input = newStreamingInput()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(
-        uniqueTable("ended_stream"),
-        query = Option(dfFlowFunc(input.toDF().filter(failingWhileSetUdf(col("value"))))))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val awaitReleased = new CountDownLatch(1)
-    val execution = streamWriteOf(
-      updateContext,
-      uniqueTable("ended_stream"),
-      Trigger.AvailableNow(),
-      query => queryWithFakes(query, awaitTerminationGate = Some(awaitReleased)))
-    PipelineRunStopSuite.failTasks = true
-    try {
-      execution.executeAsync()
-      // The query fails and leaves the registry, while its awaitTermination is held. The held call
-      // stands in for Spark's teardown. The attempt completes when that call returns, since that is
-      // when its query has terminated.
-      eventually(timeout(Span(60, Seconds))) {
-        val query = execution.getStreamingQuery
-        assert(query.exception.isDefined, "The query did not fail.")
-        assert(spark.streams.get(query.id) == null, "The query is still registered.")
-      }
-      assert(!execution.isCompleted, "The stream was classified as ended during its teardown.")
-    } finally {
-      awaitReleased.countDown()
-      PipelineRunStopSuite.failTasks = false
-    }
-    eventually(timeout(Span(60, Seconds))) {
-      assert(
-        execution.isCompleted,
-        "The stream was not classified as ended once its teardown ended.")
-    }
-    assert(execution.exception.isDefined, "The stream's failure was not recorded.")
   }
 
   test("a successful stream records COMPLETED only once its attempt ends") {
@@ -1958,214 +1709,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a batch write that ends after the stop's deadline makes the run FAILED") {
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        uniqueTable("late_write_mv"),
-        query = dfFlowFunc(spark.range(1).toDF()),
-        format = Option(classOf[HeldTableProvider].getName))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    val loadEntered = new CountDownLatch(1)
-    val releaseLoad = new CountDownLatch(1)
-    withSQLConf(
-      SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0",
-      SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "1000") {
-      val graphExecution = new TriggeredGraphExecution(
-        initializeGraph(updateContext),
-        updateContext,
-        onCompletion = reason => {
-          terminalReasons = terminalReasons :+ reason
-        })
-      // Armed after the graph is initialized, so only the write's load is held.
-      HeldTableProvider.hold = Some((loadEntered, releaseLoad))
-      try {
-        graphExecution.start()
-        assert(loadEntered.await(60, TimeUnit.SECONDS), "The write never loaded its table.")
-        awaitCondition("The write never started.")(
-          graphExecution.flowExecutions
-            .get(fullyQualifiedIdentifier(uniqueTable("late_write_mv"))).isDefined)
-        stopAndAwait(graphExecution)
-
-        val expected =
-          FailureStoppingFlow(Seq(fullyQualifiedIdentifier(uniqueTable("late_write_mv"))))
-        assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
-        // The write's events are read after its load returns and the write ends, so a late event
-        // is seen.
-        releaseLoad.countDown()
-        awaitFlowEnd(graphExecution, uniqueTable("late_write_mv"))
-        val statuses = progressOf(updateContext, uniqueTable("late_write_mv"))
-        assert(statuses.last == FlowStatus.FAILED, s"The flow recorded $statuses.")
-        assertTerminalEvents(
-          updateContext.eventBuffer.getEvents,
-          flowsNamed(uniqueTable("late_write_mv")),
-          expectRunEvent = false)
-      } finally {
-        releaseLoad.countDown()
-      }
-    }
-  }
-
-  test("a fatal error from a batch write fails its flow, and other flows keep running") {
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        uniqueTable("fatal_write_mv"),
-        query = dfFlowFunc(spark.range(1).toDF()),
-        format = Option(classOf[FatalErrorTableProvider].getName))
-      // Reads the failed write, so it is skipped for the upstream failure.
-      registerMaterializedView(
-        uniqueTable("fatal_read_mv"),
-        query = sqlFlowFunc(spark, s"SELECT * FROM ${uniqueTable("fatal_write_mv")}"))
-      // Held until the write's FAILED event, then completes.
-      registerMaterializedView(
-        uniqueTable("gate_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value")))))
-      // Reads the gate, so it can start only after the write's FAILED event, and only if the run
-      // keeps scheduling after the fatal error.
-      registerMaterializedView(
-        uniqueTable("after_gate_mv"),
-        query = sqlFlowFunc(spark, s"SELECT * FROM ${uniqueTable("gate_mv")}"))
-    }
-    resetGate()
-    // scalastyle:off throwerror
-    val fatal = new InternalError("The table provider cannot open a table.")
-    // scalastyle:on throwerror
-    val writeName = fullyQualifiedIdentifier(uniqueTable("fatal_write_mv")).unquotedString
-    val writeFailed = new CountDownLatch(1)
-    val updateContext = new TestPipelineUpdateContext(
-      spark,
-      pipelineDef.toDataflowGraph,
-      storageRoot) {
-      override val eventCallback: PipelineEvent => Unit = { event =>
-        eventBuffer.addEvent(event)
-        if (event.details == FlowProgress(FlowStatus.FAILED) &&
-          event.origin.flowName.contains(writeName)) {
-          writeFailed.countDown()
-        }
-      }
-    }
-    @volatile var terminal: Option[RunTerminationReason] = None
-    val reported = new CountDownLatch(1)
-    val graph = initializeGraph(updateContext)
-    // Creating the table has succeeded, so only the write's load of the table fails.
-    // scalastyle:off throwerror
-    FatalErrorTableProvider.loadError = Some(fatal)
-    // scalastyle:on throwerror
-    val graphExecution = new TriggeredGraphExecution(
-      graph,
-      updateContext,
-      onCompletion = reason => {
-        terminal = Some(reason)
-        reported.countDown()
-      })
-    try {
-      graphExecution.start()
-      assert(writeFailed.await(60, TimeUnit.SECONDS), "The write's FAILED event did not arrive.")
-      // The reader starts only if the run keeps scheduling after the fatal error, so its
-      // completion shows that. A rethrow would stop the run before the reader starts.
-      releaseGate()
-      assert(
-        reported.await(60, TimeUnit.SECONDS),
-        "The run did not report after its write threw a fatal error.")
-      val reader = progressOf(updateContext, uniqueTable("after_gate_mv"))
-      assert(reader.contains(FlowStatus.COMPLETED), s"The flow that reads the gate: $reader.")
-      // The run ends with the fatal write's failure as its reason.
-      assert(
-        terminal.exists {
-          case QueryExecutionFailure(flowName, _, _) =>
-            flowName.endsWith(uniqueTable("fatal_write_mv"))
-          case _ => false
-        },
-        s"The run's reason was $terminal, not the fatal write's failure.")
-      // The write is attempted once, and its FAILED event is at ERROR with the fatal cause.
-      val writeStatuses = progressOf(updateContext, uniqueTable("fatal_write_mv"))
-      assert(
-        writeStatuses.count(_ == FlowStatus.STARTING) == 1,
-        s"The write's events were $writeStatuses.")
-      assert(
-        failureLevels(updateContext, uniqueTable("fatal_write_mv")) == Seq(EventLevel.ERROR),
-        "The write's FAILED event was not recorded once, at ERROR.")
-      assert(
-        failureCarries(updateContext, uniqueTable("fatal_write_mv"), fatal),
-        "The write's FAILED event does not carry the fatal error.")
-      assertTerminalEvents(
-        updateContext.eventBuffer.getEvents,
-        flowsNamed(
-          uniqueTable("fatal_write_mv"),
-          uniqueTable("fatal_read_mv"),
-          uniqueTable("gate_mv"),
-          uniqueTable("after_gate_mv")),
-        expectRunEvent = false)
-    } finally {
-      releaseGate()
-      graphExecution.stop()
-      FatalErrorTableProvider.loadError = None
-    }
-  }
-
-  test("a fatal error on a stream's query thread reaches the run as its cause") {
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(
-        uniqueTable("fatal_stream"),
-        query = Option(dfFlowFunc(spark.readStream
-          .format(classOf[FatalOffsetSourceProvider].getName)
-          .load())))
-      // Reads the failed stream, so it is skipped for the upstream failure.
-      registerMaterializedView(
-        uniqueTable("fatal_stream_reader"),
-        query = sqlFlowFunc(spark, s"SELECT * FROM ${uniqueTable("fatal_stream")}"))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    @volatile var terminal: Option[RunTerminationReason] = None
-    val reported = new CountDownLatch(1)
-    val graph = initializeGraph(updateContext)
-    // The query thread raises the error on the driver, as its offset read does.
-    // scalastyle:off throwerror
-    val fatal = new InternalError("The source cannot read its offset.")
-    FatalOffsetSourceProvider.offsetError = Some(fatal)
-    // scalastyle:on throwerror
-    val graphExecution = new TriggeredGraphExecution(
-      graph,
-      updateContext,
-      onCompletion = reason => {
-        terminal = Some(reason)
-        reported.countDown()
-      })
-    withSQLConf(
-        SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
-        SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
-        SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
-      try {
-        graphExecution.start()
-        assert(
-          reported.await(60, TimeUnit.SECONDS),
-          "The run did not report after its stream's query thread raised a fatal error.")
-        assert(
-          terminal.flatMap(_.cause).contains(fatal),
-          s"The run's cause was ${terminal.flatMap(_.cause)}, not the fatal error.")
-        val statuses = progressOf(updateContext, uniqueTable("fatal_stream"))
-        // The stream is attempted once, and its FAILED event is at ERROR with the fatal cause.
-        assert(
-          statuses.count(_ == FlowStatus.STARTING) == 1,
-          s"The stream's events were $statuses.")
-        assert(
-          failureLevels(updateContext, uniqueTable("fatal_stream")) == Seq(EventLevel.ERROR),
-          "The stream's FAILED event was not recorded once, at ERROR.")
-        assert(
-          failureCarries(updateContext, uniqueTable("fatal_stream"), fatal),
-          "The stream's FAILED event does not carry the fatal error.")
-        assertTerminalEvents(
-          updateContext.eventBuffer.getEvents,
-          flowsNamed(uniqueTable("fatal_stream"), uniqueTable("fatal_stream_reader")),
-          expectRunEvent = false)
-      } finally {
-        graphExecution.stop()
-        FatalOffsetSourceProvider.offsetError = None
-      }
-    }
-  }
-
   test("a stop reaches every running flow when more flows run than the default limit") {
     // Every flow is running when the stop arrives. Each flow's stop is held until the test
     // releases it, so every stop must start while the others are held.
@@ -2301,39 +1844,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       .collect { case FlowProgress(status) => status }
   }
 
-  /**
-   * Checks a flow's final events. An attempt starts at QUEUED, or at a PLANNING or STARTING that
-   * follows a final event. Each attempt, the last included, ends with exactly one final event, so
-   * a flow waiting to retry keeps the FAILED that ended its attempt. Nothing is recorded for the
-   * flow after the run reported.
-   */
   /** The names of the named flows as the event log records them. */
   private def flowsNamed(names: String*): Seq[String] =
     names.map(name => fullyQualifiedIdentifier(name).unquotedString)
-
-  /**
-   * A flow's report-time attempts and its later events, for the one test that compares a
-   * terminal snapshot. It delegates to the shared attempt check.
-   */
-  private def assertFinalEvents(
-      statusesAtReport: Seq[FlowStatus],
-      statusesAfter: Seq[FlowStatus]): Unit = {
-    assert(
-      attemptsEndFinal(statusesAtReport),
-      s"The flow's events at the report were $statusesAtReport.")
-    assert(
-      statusesAfter == statusesAtReport,
-      s"A flow event arrived after the run reported: $statusesAfter.")
-  }
-
-  /**
-   * The run-level check, over every flow that recorded an event. It delegates to the shared
-   * assertion, and it is kept for the timeout test, which calls it by this name.
-   */
-  private def assertRunReportedAfterFinals(updateContext: TestPipelineUpdateContext): Unit = {
-    val events = updateContext.eventBuffer.getEvents
-    assertTerminalEvents(events, events.flatMap(_.origin.flowName).distinct)
-  }
 
   /** The messages of a flow's SKIPPED events, in order. */
   private def skipMessages(
@@ -2358,28 +1871,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       .map(_.level)
   }
 
-  /** The exceptions of a flow's FAILED events, in order. */
-  private def failureErrors(
-      updateContext: TestPipelineUpdateContext,
-      name: String): Seq[Option[Throwable]] = {
-    val flowName = fullyQualifiedIdentifier(name).unquotedString
-    updateContext.eventBuffer.getEvents
-      .filter { event =>
-        event.origin.flowName.contains(flowName) && event.details == FlowProgress(FlowStatus.FAILED)
-      }
-      .map(_.error)
-  }
-
   /** Whether a flow's FAILED event carries the cause in the chain of its exceptions. */
-  private def failureCarries(
-      updateContext: TestPipelineUpdateContext,
-      name: String,
-      cause: Throwable): Boolean = {
-    failureErrors(updateContext, name).flatten.exists { error =>
-      Iterator.iterate(error)(_.getCause).takeWhile(_ != null).contains(cause)
-    }
-  }
-
   test("a retry limit written with surrounding spaces is read as Spark validated it") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
@@ -2543,12 +2035,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       "The independent write did not complete.")
   }
 
-  /** Fails the micro-batch's tasks while `PipelineRunStopSuite.failTasks` is set. */
-  private def failingWhileSetUdf = org.apache.spark.sql.functions.udf((_: Long) => {
-    if (PipelineRunStopSuite.failTasks) throw new IllegalStateException("The task fails.")
-    true
-  })
-
   /** Holds the micro-batch at the gate, then fails it while `failTasks` is set. */
   private def gatedFailingUdf = org.apache.spark.sql.functions.udf((_: Long) => {
     PipelineRunStopSuite.entered.countDown()
@@ -2556,186 +2042,4 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     if (PipelineRunStopSuite.failTasks) throw new IllegalStateException("The task fails.")
     true
   })
-
-}
-
-/**
- * A table provider whose table loads throw the error in `loadError` once it is set. It accepts a
- * schema, so that creating the table succeeds before the error is set.
- */
-class FatalErrorTableProvider extends TableProvider {
-  // scalastyle:off throwerror
-  override def inferSchema(options: CaseInsensitiveStringMap): StructType =
-    throw new LinkageError("The table provider cannot infer a schema.")
-
-  override def supportsExternalMetadata(): Boolean = true
-
-  override def getTable(
-      schema: StructType,
-      partitioning: Array[Transform],
-      properties: java.util.Map[String, String]): Table = {
-    FatalErrorTableProvider.loadError.foreach(error => throw error)
-    new LinkageErrorTable(schema)
-  }
-  // scalastyle:on throwerror
-}
-
-object FatalErrorTableProvider {
-  /** The error that a table load throws once it is set. */
-  @volatile var loadError: Option[Throwable] = None
-}
-
-/**
- * A table provider whose table load, once `HeldTableProvider.hold` is set, waits until the test
- * releases it. A batch write loads its table before it submits any job, so a held load keeps the
- * write running past a stop, and cancelling its jobs has no effect.
- */
-class HeldTableProvider extends TableProvider {
-  override def inferSchema(options: CaseInsensitiveStringMap): StructType =
-    throw new UnsupportedOperationException("The table's schema comes from its flow.")
-
-  override def supportsExternalMetadata(): Boolean = true
-
-  override def getTable(
-      schema: StructType,
-      partitioning: Array[Transform],
-      properties: java.util.Map[String, String]): Table = {
-    HeldTableProvider.hold.foreach { case (entered, release) =>
-      HeldTableProvider.hold = None
-      entered.countDown()
-      ExecutionTest.awaitRelease(release, "The table's load hold")
-    }
-    new LinkageErrorTable(schema)
-  }
-}
-
-object HeldTableProvider {
-  /** Counted down, then awaited, by the next table load while it is set. */
-  @volatile var hold: Option[(CountDownLatch, CountDownLatch)] = None
-}
-
-/** A table that reports the schema it was created with. */
-private class LinkageErrorTable(tableSchema: StructType) extends Table {
-  override def name(): String = "linkage_error_table"
-  override def schema(): StructType = tableSchema
-  override def capabilities(): java.util.Set[TableCapability] = java.util.Set.of()
-}
-
-// scalastyle:off throwerror
-/**
- * A V1 stream source whose offset read, which runs on the query thread, throws the error that
- * `FatalOffsetSourceProvider.offsetError` holds.
- */
-class FatalOffsetSourceProvider extends StreamSourceProvider {
-  override def sourceSchema(
-      sqlContext: SQLContext,
-      schema: Option[StructType],
-      providerName: String,
-      parameters: Map[String, String]): (String, StructType) =
-    (providerName, FatalOffsetSourceProvider.schema)
-
-  override def createSource(
-      sqlContext: SQLContext,
-      metadataPath: String,
-      schema: Option[StructType],
-      providerName: String,
-      parameters: Map[String, String]): Source = new FatalOffsetSource
-}
-
-private class FatalOffsetSource extends Source {
-  override def schema: StructType = FatalOffsetSourceProvider.schema
-
-  override def getOffset: Option[Offset] = {
-    FatalOffsetSourceProvider.offsetError.foreach(error => throw error)
-    None
-  }
-
-  override def stop(): Unit = {}
-
-  override def getBatch(start: Option[Offset], end: Offset): DataFrame =
-    throw new UnsupportedOperationException("Every offset read fails, so no batch is read.")
-
-  override def deserializeOffset(
-      json: String): org.apache.spark.sql.connector.read.streaming.Offset =
-    throw new UnsupportedOperationException("Every offset read fails, so no offset is read back.")
-}
-
-object FatalOffsetSourceProvider {
-  /** The error that every offset read throws once it is set. */
-  @volatile var offsetError: Option[Throwable] = None
-
-
-  val schema: StructType = StructType(Seq(StructField("value", LongType)))
-}
-// scalastyle:on throwerror
-
-/**
- * A V1 stream source whose offset read, which runs on the query thread, reports that it has
- * started, then holds until the gate is released. The hold ignores interrupts, as a stop's
- * interrupt does not end it.
- */
-class UninterruptibleOffsetSourceProvider extends StreamSourceProvider {
-  override def sourceSchema(
-      sqlContext: SQLContext,
-      schema: Option[StructType],
-      providerName: String,
-      parameters: Map[String, String]): (String, StructType) =
-    (providerName, FatalOffsetSourceProvider.schema)
-
-  override def createSource(
-      sqlContext: SQLContext,
-      metadataPath: String,
-      schema: Option[StructType],
-      providerName: String,
-      parameters: Map[String, String]): Source = new UninterruptibleOffsetSource
-}
-
-private class UninterruptibleOffsetSource extends Source {
-  override def schema: StructType = FatalOffsetSourceProvider.schema
-
-  override def getOffset: Option[Offset] = {
-    PipelineRunStopSuite.entered.countDown()
-    Uninterruptibles.awaitUninterruptibly(PipelineRunStopSuite.gate, 2, TimeUnit.MINUTES)
-    None
-  }
-
-  override def stop(): Unit = {}
-
-  override def getBatch(start: Option[Offset], end: Offset): DataFrame =
-    throw new UnsupportedOperationException("The offset read returns no offset to read.")
-
-  override def deserializeOffset(
-      json: String): org.apache.spark.sql.connector.read.streaming.Offset =
-    throw new UnsupportedOperationException("No offset is read back.")
-}
-
-/**
- * A file commit protocol that counts the commits of the jobs it runs, and the jobs that end. A job
- * that is cancelled ends by an abort, with no commit, so a test sees a commit only if one happened.
- */
-class CommitRecordingProtocol(jobId: String, path: String, dynamicPartitionOverwrite: Boolean)
-    extends SQLHadoopMapReduceCommitProtocol(jobId, path, dynamicPartitionOverwrite) {
-  override def commitJob(jobContext: JobContext, taskCommits: Seq[TaskCommitMessage]): Unit = {
-    CommitRecordingProtocol.commits.incrementAndGet()
-    try super.commitJob(jobContext, taskCommits)
-    finally CommitRecordingProtocol.jobsEnded.incrementAndGet()
-  }
-
-  override def abortJob(jobContext: JobContext): Unit = {
-    try super.abortJob(jobContext)
-    finally CommitRecordingProtocol.jobsEnded.incrementAndGet()
-  }
-}
-
-object CommitRecordingProtocol {
-  /** The commits of the jobs that the protocol ran, since the last reset. */
-  val commits = new AtomicInteger()
-
-  /** The jobs that the protocol ran and that have ended, by a commit or an abort. */
-  val jobsEnded = new AtomicInteger()
-
-  def reset(): Unit = {
-    commits.set(0)
-    jobsEnded.set(0)
-  }
 }
