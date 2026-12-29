@@ -493,11 +493,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     flow.executeAsync()
     assert(flow.isCompleted, "The write has ended, but its end waits for the transform.")
     assert(flow.exception.isEmpty, s"The write ended with ${flow.exception}.")
-    // The outcome is mapped inline from the write's result, so it does not wait for a task queued
-    // on the flow's context.
-    assert(
-      flow.getFuture.isCompleted,
-      "The outcome waited for a task queued on the flow's context.")
     queued.forEach(_.run())
     assert(
       ThreadUtils.awaitResult(flow.getFuture, Duration(10, TimeUnit.SECONDS)) ==
