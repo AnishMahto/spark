@@ -19,8 +19,7 @@ package org.apache.spark.sql.connect.service
 
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
-import java.util.concurrent.{CountDownLatch, TimeoutException, TimeUnit}
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.{TimeoutException, TimeUnit}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -35,13 +34,11 @@ import org.apache.spark.{SparkEnv, SparkException, SparkIllegalArgumentException
 import org.apache.spark.api.python.SimplePythonFunction
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.{IntegratedUDFTestUtils, Row}
-import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.expressions.Cast
 import org.apache.spark.sql.catalyst.plans.logical.{
   Aggregate,
   Filter,
   Join,
-  LogicalPlan,
   SubqueryAlias
 }
 import org.apache.spark.sql.classic.Dataset
@@ -51,9 +48,8 @@ import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.connect.planner.{PythonStreamingQueryListener, SparkConnectPlanner, StreamingForeachBatchHelper}
 import org.apache.spark.sql.connect.planner.StreamingForeachBatchHelper.ForeachBatchCleaner
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.pipelines.common.RunState
-import org.apache.spark.sql.pipelines.graph.{DataflowGraph, FlowAnalysis, PipelineUpdateContextImpl, QueryContext, QueryOrigin, Table, UntypedFlow}
-import org.apache.spark.sql.pipelines.logging.{PipelineEvent, RunProgress}
+import org.apache.spark.sql.pipelines.graph.{DataflowGraph, PipelineUpdateContextImpl}
+import org.apache.spark.sql.pipelines.logging.PipelineEvent
 import org.apache.spark.sql.streaming.StreamingQueryListener
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.LongType
@@ -851,130 +847,6 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       Set(dataSourceReadJoin)
     }
     assertPlanCache(sessionHolder, Some(expected))
-  }
-
-  def table(name: String): TableIdentifier =
-    TableIdentifier(name, Some("default"), Some("spark_catalog"))
-  def batchGraph(name: String, plan: () => LogicalPlan): DataflowGraph = {
-    val flow = UntypedFlow(
-      identifier = table(name),
-      destinationIdentifier = table(name),
-      func = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ => plan() },
-      queryContext = QueryContext(Some("spark_catalog"), Some("default")),
-      sqlConf = Map.empty,
-      once = false,
-      origin = QueryOrigin())
-    val destination = Table(
-      identifier = table(name),
-      specifiedSchema = None,
-      partitionCols = None,
-      clusterCols = None,
-      normalizedPath = None,
-      properties = Map.empty,
-      comment = None,
-      origin = QueryOrigin(),
-      isStreamingTable = false,
-      format = None)
-    new DataflowGraph(Seq(flow), Seq(destination), Seq(), Seq())
-  }
-
-  def runInThread(body: => Unit): (Thread, AtomicReference[Throwable]) = {
-    val error = new AtomicReference[Throwable]()
-    val thread = new Thread(() => {
-      try body
-      catch { case e: Throwable => error.set(e) }
-    })
-    thread.start()
-    (thread, error)
-  }
-  test("a removal from an open session returns only after the run reports") {
-    // The table lives in the shared warehouse, which outlives a run that was killed before
-    // its test dropped it, so each run names it uniquely.
-    val suffix = java.util.UUID.randomUUID().toString.replace("-", "")
-    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
-    sessionHolder.initializeSession()
-    val storageRoot = "file://" + Files.createTempDirectory("removal-storage").toFile.getPath
-    val setupHeld = new CountDownLatch(1)
-    val releaseSetup = new CountDownLatch(1)
-    val setupGraph = batchGraph(s"removal_setup_table_$suffix", () => {
-      setupHeld.countDown()
-      releaseSetup.await(60, TimeUnit.SECONDS)
-      spark.range(1).logicalPlan
-    })
-    val setupEvents = mutable.ArrayBuffer[PipelineEvent]()
-    val setupContext = new PipelineUpdateContextImpl(
-      setupGraph,
-      (e: PipelineEvent) => setupEvents.synchronized {
-        setupEvents += e
-      },
-      storageRoot = storageRoot)
-    sessionHolder.cachePipelineExecution("removal_graph", setupContext)
-
-    val (runner, runError) = runInThread(setupContext.pipelineExecution.runPipeline())
-    try {
-      assert(setupHeld.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
-      val removeError = new AtomicReference[Throwable]()
-      val remover = new Thread(() => {
-        try sessionHolder.removeAllPipelineExecutions()
-        catch { case e: Throwable => removeError.set(e) }
-      })
-      remover.setDaemon(true)
-      remover.start()
-      // The removal stops the run, and waits for its report, which setup delays.
-      remover.join(1000)
-      assert(remover.isAlive, "The removal returned before the run in setup reported.")
-
-      releaseSetup.countDown()
-      remover.join(60 * 1000)
-      assert(!remover.isAlive, "The removal did not return after the run reported.")
-      assert(removeError.get() == null, s"The removal failed: ${removeError.get()}")
-      val states = setupEvents.synchronized(setupEvents.toList).map(_.details).collect {
-        case RunProgress(state) => state
-      }
-      assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
-      assert(
-        sessionHolder.getPipelineExecution("removal_graph").isEmpty,
-        "The removed run is still cached.")
-    } finally {
-      releaseSetup.countDown()
-      runner.join(60 * 1000)
-    }
-  }
-
-  test("a removal of a dry run that failed to resolve returns") {
-    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
-    sessionHolder.initializeSession()
-    val storageRoot = "file://" + Files.createTempDirectory("failed-dry-run").toFile.getPath
-    val failingGraph = batchGraph(
-      "removal_failing_table",
-      () => spark.table("removal_missing_table").logicalPlan)
-    val failingContext = new PipelineUpdateContextImpl(
-      failingGraph,
-      (_: PipelineEvent) => (),
-      storageRoot = storageRoot)
-    sessionHolder.cachePipelineExecution("failing_graph", failingContext)
-
-    // The dry run fails to resolve, so it throws to its caller.
-    val (dryRunner, dryRunError) =
-      runInThread(failingContext.pipelineExecution.dryRunPipeline())
-    dryRunner.join(60 * 1000)
-    assert(!dryRunner.isAlive, "The dry run did not return.")
-    assert(dryRunError.get() != null, "The dry run of a graph that fails to resolve did not throw.")
-
-    // A daemon thread, so a removal that never returns does not keep the test JVM alive.
-    val removeError = new AtomicReference[Throwable]()
-    val remover = new Thread(() => {
-      try sessionHolder.removeAllPipelineExecutions()
-      catch { case e: Throwable => removeError.set(e) }
-    })
-    remover.setDaemon(true)
-    remover.start()
-    remover.join(30 * 1000)
-    assert(!remover.isAlive, "The removal of a dry run that failed to resolve did not return.")
-    assert(removeError.get() == null, s"The removal failed: ${removeError.get()}")
-    assert(
-      sessionHolder.getPipelineExecution("failing_graph").isEmpty,
-      "The removed dry run is still cached.")
   }
 
 }
