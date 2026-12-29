@@ -30,11 +30,14 @@ import scala.util.Try
 
 import com.google.common.util.concurrent.Uninterruptibles
 import org.apache.hadoop.fs.RawLocalFileSystem
+import org.apache.hadoop.mapreduce.JobContext
 import org.scalatest.time.{Seconds, Span}
 
+import org.apache.spark.internal.io.FileCommitProtocol.TaskCommitMessage
 import org.apache.spark.sql.{DataFrame, SQLContext}
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability, TableProvider}
 import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
 import org.apache.spark.sql.execution.streaming.{Offset, Source}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.{col, udf}
@@ -382,6 +385,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   test("stopping a run cancels its running batch job") {
     resetGate()
+    CommitRecordingProtocol.reset()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
         uniqueTable("blocked_mv"),
@@ -392,7 +396,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     // The UDF gives up on its own only after two minutes, far past this timeout, so only the
     // stop's cancel can end the job in time.
     val jobsBeforeRun = spark.sparkContext.statusTracker.getActiveJobIds().toSet
-    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "10000") {
+    withSQLConf(
+        SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "10000",
+        SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key -> classOf[CommitRecordingProtocol].getName) {
       try {
         updateContext.pipelineExecution.startPipeline()
         assert(
@@ -404,6 +410,15 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         assert(runJobs.nonEmpty, "The run started no job.")
 
         stopAndAwait(updateContext)
+        val commitsAtReport = CommitRecordingProtocol.commits.get()
+        // The write's task is released only now. Once its job has ended, any commit has happened.
+        releaseGate()
+        awaitCondition("The run's batch job did not end after its release.")(
+          CommitRecordingProtocol.jobsEnded.get() > 0)
+        assert(
+          commitsAtReport == 0 && CommitRecordingProtocol.commits.get() == 0,
+          "The write committed after the run reported: " +
+            s"${CommitRecordingProtocol.commits.get()} commits.")
 
         awaitCondition("The run's batch job is still running after the stop.")(
           runJobs.forall(!spark.sparkContext.statusTracker.getActiveJobIds().contains(_))
@@ -536,6 +551,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("a stop before a batch write begins prevents the write") {
+    CommitRecordingProtocol.reset()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
         uniqueTable("unstarted_mv"),
@@ -550,13 +566,19 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val execution = new FlowPlanner(initializedGraph, updateContext, _ => Trigger.AvailableNow())(
       ExecutionContext.global).plan(flow)
 
-    execution.stop()
-    execution.executeAsync()
-    val result = ThreadUtils.awaitResult(execution.getFuture, Duration(60, TimeUnit.SECONDS))
+    val result = withSQLConf(
+        SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key -> classOf[CommitRecordingProtocol].getName) {
+      execution.stop()
+      execution.executeAsync()
+      ThreadUtils.awaitResult(execution.getFuture, Duration(60, TimeUnit.SECONDS))
+    }
 
     val tableName = fullyQualifiedIdentifier(uniqueTable("unstarted_mv")).unquotedString
     val rows = if (spark.catalog.tableExists(tableName)) spark.table(tableName).count() else 0L
     assert(rows == 0L, s"The write ran after a stop that came before it began: $rows rows.")
+    assert(
+      CommitRecordingProtocol.commits.get() == 0,
+      "The write committed after a stop that came before it began.")
     assert(result == ExecutionResult.STOPPED, s"The flow that did not write ended as $result.")
   }
 
@@ -2618,4 +2640,35 @@ private class UninterruptibleOffsetSource extends Source {
   override def deserializeOffset(
       json: String): org.apache.spark.sql.connector.read.streaming.Offset =
     throw new UnsupportedOperationException("No offset is read back.")
+}
+
+/**
+ * A file commit protocol that counts the commits of the jobs it runs, and the jobs that end. A job
+ * that is cancelled ends by an abort, with no commit, so a test sees a commit only if one happened.
+ */
+class CommitRecordingProtocol(jobId: String, path: String, dynamicPartitionOverwrite: Boolean)
+    extends SQLHadoopMapReduceCommitProtocol(jobId, path, dynamicPartitionOverwrite) {
+  override def commitJob(jobContext: JobContext, taskCommits: Seq[TaskCommitMessage]): Unit = {
+    CommitRecordingProtocol.commits.incrementAndGet()
+    try super.commitJob(jobContext, taskCommits)
+    finally CommitRecordingProtocol.jobsEnded.incrementAndGet()
+  }
+
+  override def abortJob(jobContext: JobContext): Unit = {
+    try super.abortJob(jobContext)
+    finally CommitRecordingProtocol.jobsEnded.incrementAndGet()
+  }
+}
+
+object CommitRecordingProtocol {
+  /** The commits of the jobs that the protocol ran, since the last reset. */
+  val commits = new AtomicInteger()
+
+  /** The jobs that the protocol ran and that have ended, by a commit or an abort. */
+  val jobsEnded = new AtomicInteger()
+
+  def reset(): Unit = {
+    commits.set(0)
+    jobsEnded.set(0)
+  }
 }
