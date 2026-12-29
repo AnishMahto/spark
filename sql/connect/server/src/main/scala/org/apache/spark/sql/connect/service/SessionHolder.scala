@@ -399,11 +399,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     logInfo(
       log"Closing session with userId: ${MDC(LogKeys.USER_ID, userId)} and " +
         log"sessionId: ${MDC(LogKeys.SESSION_ID, sessionId)}")
-    // Set under the cache's monitor, so that a registration either lands in the cache before the
-    // close begins, or fails.
-    pipelineExecutions.synchronized {
-      closedTimeMs = Some(System.currentTimeMillis())
-    }
+    closedTimeMs = Some(System.currentTimeMillis())
 
     if (Utils.isTesting && eventManager.status == SessionStatus.Pending) {
       // Testing-only: Some sessions created by SparkConnectTestUtils.createDummySessionHolder are
@@ -558,12 +554,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
    */
   private[connect] def cachePipelineExecution(
       graphId: String,
-      pipelineUpdateContext: PipelineUpdateContext): Unit = pipelineExecutions.synchronized {
-    // Under the monitor, a run either registers before the close begins, and is interrupted with
-    // its operation, or fails here, since the close has already begun.
-    if (closedTimeMs.isDefined) {
-      throw IllegalStateErrors.sessionAlreadyClosed(key.toString)
-    }
+      pipelineUpdateContext: PipelineUpdateContext): Unit = {
     pipelineExecutions.compute(
       graphId,
       (_, existing) => {
