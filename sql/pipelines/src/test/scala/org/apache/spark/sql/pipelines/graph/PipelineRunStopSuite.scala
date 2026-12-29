@@ -21,7 +21,7 @@ import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, 
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.Duration
@@ -2355,10 +2355,25 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("a fatal error at a flow's startup is not retried, and its cause reaches the run") {
+    // The graph is resolved before the run. A flow's analysis after that runs at its start, so the
+    // error reaches the scheduling thread after the flow's RUNNING event.
+    val resolved = new AtomicBoolean(false)
+    val attempts = new AtomicInteger()
+    // scalastyle:off throwerror
+    val fatal = new InternalError("The flow cannot start.")
+    // scalastyle:on throwerror
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
         uniqueTable("fatal_startup_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("value")))
+        query = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+          if (resolved.get()) {
+            attempts.incrementAndGet()
+            // scalastyle:off throwerror
+            throw fatal
+            // scalastyle:on throwerror
+          }
+          spark.range(3).logicalPlan
+        })
       // Reads the failed flow, so it is skipped for the upstream failure.
       registerMaterializedView(
         uniqueTable("fatal_startup_reader"),
@@ -2367,13 +2382,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         uniqueTable("independent_mv"),
         query = dfFlowFunc(spark.range(3).toDF("value")))
     }
-    // scalastyle:off throwerror
-    val fatal = new InternalError("The flow cannot start.")
-    // scalastyle:on throwerror
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val resolvedGraph = initializeGraph(updateContext)
+    resolved.set(true)
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    val attempts = new AtomicInteger()
     withSQLConf(
         SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
         SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
@@ -2381,17 +2393,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       val graphExecution = new TriggeredGraphExecution(
         resolvedGraph,
         updateContext,
-        onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
-        override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
-          if (flow.identifier == fullyQualifiedIdentifier(uniqueTable("fatal_startup_mv"))) {
-            attempts.incrementAndGet()
-            // scalastyle:off throwerror
-            throw fatal
-            // scalastyle:on throwerror
-          }
-          super.planAndStartFlow(flow)
-        }
-      }
+        onCompletion = reason => terminalReasons = terminalReasons :+ reason)
       graphExecution.start()
       awaitReport(graphExecution.awaitCompletion())
     }
