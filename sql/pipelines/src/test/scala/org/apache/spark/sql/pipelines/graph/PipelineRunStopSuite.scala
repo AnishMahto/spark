@@ -841,10 +841,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
     @volatile var failedAtReport: Seq[FlowStatus] = Nil
     @volatile var queuedAtReport: Seq[FlowStatus] = Nil
-    // The poll interval is long, so the stop, not the poll, records the failure that ended. With no
-    // retries the failure is not waiting for one, so the queued dependent is not held back by it.
+    // The scheduler records a flow's end only when its poll wait ends, so an unbounded interval
+    // leaves the stop as the only thing that ends the wait. With no retries the failure is not
+    // waiting for one, so the queued dependent is not held back by it.
     withSQLConf(
-      SQLConf.PIPELINES_STREAM_STATE_POLLING_INTERVAL.key -> "60",
+      SQLConf.PIPELINES_STREAM_STATE_POLLING_INTERVAL.key -> Long.MaxValue.toString,
       SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
       val graphExecution = new TriggeredGraphExecution(
         initializeGraph(updateContext),
