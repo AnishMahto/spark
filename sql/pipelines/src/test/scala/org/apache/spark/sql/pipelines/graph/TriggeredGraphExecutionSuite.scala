@@ -17,6 +17,9 @@
 
 package org.apache.spark.sql.pipelines.graph
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicInteger
+
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.sql.{functions, Row}
@@ -24,12 +27,21 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.classic.{DataFrame, Dataset}
 import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Identifier, TableCatalog}
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.common.{FlowStatus, RunState}
 import org.apache.spark.sql.pipelines.graph.TriggeredGraphExecution.StreamState
 import org.apache.spark.sql.pipelines.logging.{EventLevel, FlowProgress}
 import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.{IntegerType, StringType, StructType}
+
+object TriggeredGraphExecutionSuite {
+  /**
+   * Holds the delayed UDF until the test's stop interrupts it. A static, because UDF closures are
+   * serialized to executors.
+   */
+  @volatile var delayGate: CountDownLatch = new CountDownLatch(1)
+}
 
 class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession {
 
@@ -552,9 +564,10 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
     val session = spark
     import session.implicits._
 
-    // A UDF which adds a delay
+    // The UDF holds until the stop interrupts it, so the flow stays RUNNING until the stop.
+    TriggeredGraphExecutionSuite.delayGate = new CountDownLatch(1)
     val delayUDF = functions.udf((_: String) => {
-      Thread.sleep(5 * 1000)
+      TriggeredGraphExecutionSuite.delayGate.await(60, TimeUnit.SECONDS)
       true
     })
     spark.sql("CREATE TABLE src1 USING PARQUET AS SELECT * FROM RANGE(10)")
@@ -595,6 +608,7 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
       graphExecution.stop()
       graphExecution.awaitCompletion()
     }
+    TriggeredGraphExecutionSuite.delayGate.countDown()
     assert(
       getFlowsWithState(graphExecution, StreamState.SUCCESSFUL) == Set(
         fullyQualifiedIdentifier("input_table")
@@ -1122,5 +1136,42 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
 
   test("chooseRunTerminationReason has no reason when no flow stopped the run") {
     assert(TriggeredGraphExecution.chooseRunTerminationReason(Iterator.empty).isEmpty)
+  }
+
+  test("a stop during planning starts no other flow of the batch") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      (1 to 3).foreach { i =>
+        registerMaterializedView(s"independent_mv_$i", query = dfFlowFunc(spark.range(1).toDF()))
+      }
+    }
+    val unresolvedGraph = pipelineDef.toDataflowGraph
+    val updateContext = TestPipelineUpdateContext(spark, unresolvedGraph, storageRoot)
+    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+    val resolvedGraph = DatasetManager.materializeDatasets(
+      unresolvedGraph.resolve(caseSensitive).validate(caseSensitive),
+      updateContext)
+
+    val plannedFlows = new AtomicInteger()
+    var completions = Seq.empty[RunTerminationReason]
+    // The limit admits all three flows into one batch, so the batch's later flows are the ones at
+    // stake. The limit is read when the execution is constructed, so it is set around it.
+    withSQLConf(SQLConf.PIPELINES_MAX_CONCURRENT_FLOWS.key -> "3") {
+      val execution = new TriggeredGraphExecution(
+        resolvedGraph,
+        updateContext,
+        onCompletion = reason => completions = completions :+ reason) {
+        override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+          plannedFlows.incrementAndGet()
+          stop()
+          super.planAndStartFlow(flow)
+        }
+      }
+      execution.start()
+      execution.awaitCompletion()
+    }
+    assert(
+      plannedFlows.get() == 1,
+      s"The scheduler planned ${plannedFlows.get()} flows after a stop.")
+    assert(completions == Seq(RunCanceled()), s"The run ended as $completions.")
   }
 }
