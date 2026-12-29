@@ -556,9 +556,7 @@ class TriggeredGraphExecution(
   }
 
   override def awaitCompletion(): Unit = {
-    topologicalExecutionThread.foreach { thread =>
-      TriggeredGraphExecution.keepingInterrupt(thread.join())
-    }
+    topologicalExecutionThread.foreach(_.join)
   }
 
   private[graph] def awaitCompletionUninterruptibly(): Unit = {
@@ -594,19 +592,6 @@ case class TriggeredFailureInfo(
 }
 
 object TriggeredGraphExecution {
-
-  /**
-   * Runs a wait for a run's thread. An interrupt ends the wait, and the waiting thread keeps the
-   * interrupt flag, then the exception is rethrown for its caller to handle.
-   */
-  private[graph] def keepingInterrupt[T](wait: => T): T = {
-    try wait
-    catch {
-      case e: InterruptedException =>
-        Thread.currentThread().interrupt()
-        throw e
-    }
-  }
 
   /**
    * Picks the run-termination reason from the failures that stopped flows: flows that exhausted
