@@ -1201,6 +1201,12 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(runError.get() eq canceledError, s"runPipeline ended with ${runError.get()}.")
       val states = runStates(updateContext)
       assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
+      // The stream's STOPPED is recorded before the run's CANCELED event.
+      val statusesAtCanceled = progressAtTerminal(updateContext, uniqueTable("blocked_stream"))
+      assert(statusesAtCanceled.contains(FlowStatus.STOPPED), s"At CANCELED: $statusesAtCanceled.")
+      assertFinalEvents(
+        statusesAtCanceled,
+        progressOf(updateContext, uniqueTable("blocked_stream")))
       assert(!streamsActiveAtReturn, "runPipeline returned while the stream was active.")
       assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
     } finally {
