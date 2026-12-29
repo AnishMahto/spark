@@ -191,14 +191,14 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
       }
       flow.executeAsync()
       val timeout = Duration(10, TimeUnit.SECONDS)
-      if (stopFirst) {
-        flow.stop()
-        delivered.success(())
-        assert(ThreadUtils.awaitResult(flow.getFuture, timeout) == ExecutionResult.STOPPED)
-      } else {
-        delivered.success(())
-        assert(ThreadUtils.awaitResult(flow.getFuture, timeout) == ExecutionResult.FINISHED)
-      }
+      if (stopFirst) flow.stop()
+      // The write is still held, so the flow has not ended, whichever order the stop came in.
+      assert(
+        !flow.getFuture.isCompleted,
+        s"The flow ended while its write was held, with stopFirst = $stopFirst.")
+      delivered.success(())
+      val expected = if (stopFirst) ExecutionResult.STOPPED else ExecutionResult.FINISHED
+      assert(ThreadUtils.awaitResult(flow.getFuture, timeout) == expected)
     }
   }
 }
