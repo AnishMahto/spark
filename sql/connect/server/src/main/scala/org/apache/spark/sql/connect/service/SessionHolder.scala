@@ -421,6 +421,8 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     SparkConnectService.streamingSessionManager.cleanupRunningQueries(this, blocking = true)
     streamingForeachBatchRunnerCleanerCache.cleanUpAll() // Clean up any streaming workers.
     removeAllListeners() // removes all listener and stop python listener processes if necessary.
+    // Clears the run cache. Each run is stopped by its operation's interrupt below.
+    pipelineExecutions.clear()
 
     // Clean up dataflow graphs
     dataflowGraphRegistry.dropAllDataflowGraphs()
