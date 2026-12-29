@@ -69,6 +69,9 @@ object PipelineRunStopSuite {
   /** When set, the next checkpoint directory a run creates is held until its latch is released. */
   @volatile var holdCheckpointMkdirs: Option[(CountDownLatch, CountDownLatch)] = None
 
+  /** When set, the next checkpoint directory's creation runs this step on the creating thread. */
+  @volatile var checkpointMkdirsStep: Option[() => Unit] = None
+
   /** When set, every task of the test's stream fails, so its query fails. */
   @volatile var failTasks: Boolean = false
   /** Counted down by each overlap test's job as it reaches the overlap gate. */
@@ -81,6 +84,9 @@ object PipelineRunStopSuite {
 
   def onMkdirs(path: String): Unit = {
     if (path.contains("_checkpoints")) {
+      val step = checkpointMkdirsStep
+      checkpointMkdirsStep = None
+      step.foreach(_())
       holdCheckpointMkdirs.foreach { case (checkpointEntered, release) =>
         holdCheckpointMkdirs = None
         checkpointEntered.countDown()
@@ -1795,35 +1801,55 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a setup step the caller's interrupt cuts short ends the run as CANCELED") {
-    // Flows are resolved on other threads, so the step interrupts the caller, as an interrupt of
-    // the caller during setup does.
-    val caller = Thread.currentThread()
-    Seq[(String, () => Throwable, RunState)](
-      ("an interrupted step", () => new ClosedByInterruptException(), RunState.CANCELED),
-      ("a failed step", () => new IllegalStateException("The flow failed."), RunState.FAILED)
-    ).foreach { case (kind, failure, expected) =>
-      resetGate()
-      val pipelineDef = new TestGraphRegistrationContext(spark) {
-        registerTable(
-          uniqueTable("failing_stream"),
-          query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
-            if (expected == RunState.CANCELED) caller.interrupt()
-            throw failure()
-          }))
+  test("an interrupt reaching the caller's checkpoint reset ends the run as CANCELED") {
+    // The reset runs on the caller's thread, so each step below is taken on the caller there.
+    resetGate()
+    releaseGate()
+    val input = newStreamingInput()
+    def pipeline: DataflowGraph =
+      streamingPipeline(input, uniqueTable("held_stream")).toDataflowGraph
+    val root =
+      Files.createTempDirectory("reset-caller-interrupt-checkpoints").toFile.getCanonicalPath
+    spark.conf.set("fs.file.impl", classOf[HoldingLocalFileSystem].getName)
+    spark.conf.set("fs.file.impl.disable.cache", "true")
+    try {
+      // A first run that completes, so that the full refresh has a checkpoint to roll.
+      val firstRun = TestPipelineUpdateContext(spark, pipeline, root)
+      firstRun.pipelineExecution.runPipeline()
+      assert(runStates(firstRun) == Seq(RunState.COMPLETED))
+
+      Seq[(String, () => Unit)](
+        // An interrupt-type error other than InterruptedException, thrown with the flag set.
+        "a flagged interrupt-type error" -> { () =>
+          Thread.currentThread().interrupt()
+          throw new ClosedByInterruptException()
+        },
+        // An InterruptedException that reaches the caller with its flag cleared.
+        "an InterruptedException with its flag cleared" -> { () =>
+          Thread.interrupted()
+          throw new InterruptedException("The caller was interrupted.")
+        }
+      ).foreach { case (kind, step) =>
+        PipelineRunStopSuite.checkpointMkdirsStep = Some(step)
+        val fullRefresh =
+          TestPipelineUpdateContext(spark, pipeline, root, fullRefreshTables = AllTables)
+        try {
+          fullRefresh.pipelineExecution.runPipeline()
+          assert(
+            runStates(fullRefresh) == Seq(RunState.CANCELED),
+            s"$kind reported ${runStates(fullRefresh)}.")
+          assert(
+            PipelineRunStopSuite.checkpointMkdirsStep.isEmpty,
+            s"$kind never reached the reset.")
+        } finally {
+          Thread.interrupted()
+          PipelineRunStopSuite.checkpointMkdirsStep = None
+        }
       }
-      val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-      try {
-        updateContext.pipelineExecution.runPipeline()
-        assert(
-          runStates(updateContext) == Seq(expected),
-          s"$kind reported ${runStates(updateContext)}.")
-        assert(Thread.currentThread().isInterrupted == (expected == RunState.CANCELED),
-          s"$kind left the caller's interrupt status wrong.")
-      } finally {
-        Thread.interrupted()
-      }
-      assert(!flowStatuses(updateContext).contains(FlowStatus.STARTING), s"$kind started a flow.")
+    } finally {
+      spark.conf.unset("fs.file.impl")
+      spark.conf.unset("fs.file.impl.disable.cache")
+      PipelineRunStopSuite.checkpointMkdirsStep = None
     }
   }
 
