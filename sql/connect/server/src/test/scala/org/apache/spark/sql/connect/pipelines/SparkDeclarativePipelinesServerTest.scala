@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.connect.pipelines
 
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.CountDownLatch
 
 import scala.collection.mutable.ArrayBuffer
 
@@ -31,7 +31,7 @@ import org.apache.spark.sql.connect.planner.SparkConnectPlanner
 import org.apache.spark.sql.connect.service.{SessionHolder, SessionKey, SparkConnectService}
 import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.pipelines.utils.{PipelineTest, StorageRootMixin}
+import org.apache.spark.sql.pipelines.utils.{ExecutionTest, PipelineTest, StorageRootMixin}
 
 object SparkDeclarativePipelinesServerTest {
   /** Counted down by the held row's UDF when the row reaches the gate. */
@@ -96,7 +96,9 @@ class SparkDeclarativePipelinesServerTest extends SparkConnectServerTest with St
     SparkDeclarativePipelinesServerTest.heldGate = new CountDownLatch(1)
     getDefaultSessionHolder.session.udf.register("held_row", (value: Long) => {
       SparkDeclarativePipelinesServerTest.heldEntered.countDown()
-      SparkDeclarativePipelinesServerTest.heldGate.await(2, TimeUnit.MINUTES)
+      ExecutionTest.awaitRelease(
+        SparkDeclarativePipelinesServerTest.heldGate,
+        "The held row's gate")
       value
     })
     "held_row"

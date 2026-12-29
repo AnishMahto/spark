@@ -82,7 +82,7 @@ object PipelineRunStopSuite {
       holdCheckpointMkdirs.foreach { case (checkpointEntered, release) =>
         holdCheckpointMkdirs = None
         checkpointEntered.countDown()
-        release.await(60, TimeUnit.SECONDS)
+        ExecutionTest.awaitRelease(release, "The checkpoint directory's hold")
       }
     }
   }
@@ -333,7 +333,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
         startupEntered.countDown()
         // Held until the stop is requested, so the stop arrives during the startup.
-        try releaseStartup.await(60, TimeUnit.SECONDS)
+        try ExecutionTest.awaitRelease(releaseStartup, "The startup hold")
         catch { case _: InterruptedException => startupInterrupted = true }
         super.planAndStartFlow(flow)
       }
@@ -1012,7 +1012,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
       override def stopFlow(pf: FlowExecution): Unit = {
         stopEntered.countDown()
-        releaseStop.await(60, TimeUnit.SECONDS)
+        ExecutionTest.awaitRelease(releaseStop, "The stop hold")
         super.stopFlow(pf)
       }
     }
@@ -1058,7 +1058,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         new FlowProgressEventLogger(eventCallback = eventCallback) {
           override def recordStart(flowExecution: FlowExecution): Unit = {
             startHeld.countDown()
-            releaseStart.await(60, TimeUnit.SECONDS)
+            ExecutionTest.awaitRelease(releaseStart, "The start hold")
             super.recordStart(flowExecution)
           }
         }
@@ -1229,7 +1229,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         query = Option(heldFlowFunc(
           () => {
             setupEntered.countDown()
-            releaseSetup.await(60, TimeUnit.SECONDS)
+            ExecutionTest.awaitRelease(releaseSetup, "The setup hold")
             ()
           },
           input)))
@@ -1269,7 +1269,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           override def recordQueued(flow: ResolvedFlow): Unit = {
             if (startEntered.getCount > 0) {
               startEntered.countDown()
-              releaseStart.await(60, TimeUnit.SECONDS)
+              ExecutionTest.awaitRelease(releaseStart, "The start hold")
             }
             super.recordQueued(flow)
           }
@@ -1333,7 +1333,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
       override def stopFlow(pf: FlowExecution): Unit = {
         stopEntered.countDown()
-        releaseStop.await(60, TimeUnit.SECONDS)
+        ExecutionTest.awaitRelease(releaseStop, "The stop hold")
         super.stopFlow(pf)
       }
     }
@@ -1367,7 +1367,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         uniqueTable("failing_stream"),
         query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
           setupEntered.countDown()
-          releaseSetup.await(60, TimeUnit.SECONDS)
+          ExecutionTest.awaitRelease(releaseSetup, "The setup hold")
           throw new IllegalStateException("The flow failed to analyze.")
         }))
     }
@@ -1441,7 +1441,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
             if (holdResolution) {
               resolving.countDown()
-              releaseResolution.await(60, TimeUnit.SECONDS)
+              ExecutionTest.awaitRelease(releaseResolution, "The resolution hold")
             }
             input.toDF().logicalPlan
           })
@@ -1557,7 +1557,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           uniqueTable(s"held_table_$i"),
           query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
             started(i).countDown()
-            try releaseResolution.await(60, TimeUnit.SECONDS)
+            try ExecutionTest.awaitRelease(releaseResolution, "The resolution hold")
             catch { case _: InterruptedException => interrupted.incrementAndGet() }
             completed(i).countDown()
             spark.range(1).logicalPlan
@@ -1637,7 +1637,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         query = Option(heldFlowFunc(
           () => {
             resolutionEntered.countDown()
-            releaseResolution.await(60, TimeUnit.SECONDS)
+            ExecutionTest.awaitRelease(releaseResolution, "The resolution hold")
             ()
           },
           input)))
@@ -2417,7 +2417,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   /** Holds the micro-batch at the gate, then fails it while `failTasks` is set. */
   private def gatedFailingUdf = org.apache.spark.sql.functions.udf((_: Long) => {
     PipelineRunStopSuite.entered.countDown()
-    PipelineRunStopSuite.gate.await(2, TimeUnit.MINUTES)
+    ExecutionTest.awaitRelease(PipelineRunStopSuite.gate, "The UDF's gate")
     if (PipelineRunStopSuite.failTasks) throw new IllegalStateException("The task fails.")
     true
   })
@@ -2468,7 +2468,7 @@ class HeldTableProvider extends TableProvider {
     HeldTableProvider.hold.foreach { case (entered, release) =>
       HeldTableProvider.hold = None
       entered.countDown()
-      release.await(20, TimeUnit.SECONDS)
+      ExecutionTest.awaitRelease(release, "The table's load hold")
     }
     new LinkageErrorTable(schema)
   }

@@ -57,7 +57,7 @@ class PipelineExecutionSuite extends ExecutionTest with SharedSparkSession {
         "unresolvable_mv",
         query = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
           resolutionEntered.countDown()
-          releaseResolution.await(60, TimeUnit.SECONDS)
+          ExecutionTest.awaitRelease(releaseResolution, "The resolution hold")
           spark.table("missing_table").logicalPlan
         })
     }
