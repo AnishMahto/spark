@@ -22,16 +22,21 @@ import java.util.concurrent.TimeUnit
 import scala.concurrent.{ExecutionContext, Future}
 import scala.concurrent.duration.Duration
 
-import org.apache.spark.{JobArtifactSet, JobArtifactState, SparkFunSuite}
+import org.apache.spark.{JobArtifactSet, JobArtifactState}
+import org.apache.spark.internal.config
+import org.apache.spark.sql.catalyst.TableIdentifier
+import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.pipelines.utils.{ExecutionTest, TestGraphRegistrationContext}
+import org.apache.spark.sql.streaming.{StreamingQuery, Trigger}
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.util.{SparkFatalException, ThreadUtils}
+import org.apache.spark.util.{SparkFatalException, ThreadUtils, Utils}
 
 /**
  * Unit tests for `FlowExecution.completingFuture`, the wrapper that runs a flow's body and a
  * stream's stop. Each test submits to a single-thread executor and runs no pipeline, so one worker
  * serves every submission in the test.
  */
-class FlowExecutionSuite extends SparkFunSuite with SharedSparkSession {
+class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
 
   private val awaitTimeout = Duration(30, TimeUnit.SECONDS)
   private val propertyKey = "spark.pipelines.test.flowExecution"
@@ -103,6 +108,69 @@ class FlowExecutionSuite extends SparkFunSuite with SharedSparkSession {
     withWorker { ec =>
       val error = new IllegalStateException("simulated")
       assert(failureOf(FlowExecution.completingFuture(spark)(throw error)(ec)) eq error)
+    }
+  }
+
+  /** A write to the table "settled", and its context, for tests that drive a write's future. */
+  private def settledWrite(): (TestPipelineUpdateContext, Output) = {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable("settled")
+    }
+    val graph = pipelineDef.toDataflowGraph
+    (TestPipelineUpdateContext(spark, graph, storageRoot), graph.output.values.head)
+  }
+
+  /**
+   * A stream that sets the reject flag after its query starts. The restore of the core conf it set
+   * before starting then fails, after the query has started.
+   */
+  private class RestoreBreakingStream(context: TestPipelineUpdateContext, output: Output)
+      extends StreamingFlowExecution {
+    override val identifier: TableIdentifier = TableIdentifier("restore_stream")
+    override def getOrigin: QueryOrigin = QueryOrigin()
+    override def updateContext: PipelineUpdateContext = context
+    override def destination: Output = output
+    override def flow: ResolvedFlow =
+      throw new UnsupportedOperationException("The restore test does not plan its flow.")
+    override val checkpointPath: String = Utils.createTempDir().getAbsolutePath
+    override def trigger: Trigger = Trigger.ProcessingTime("1 second")
+    override protected val sqlConf: Map[String, String] = Map(config.CPUS_PER_TASK.key -> "2")
+    override implicit def executionContext: ExecutionContext = ExecutionContext.global
+
+    override protected def startStream(): StreamingQuery = {
+      val query = spark.readStream
+        .format("rate")
+        .load()
+        .writeStream
+        .format("memory")
+        .queryName("restore_stream")
+        .option("checkpointLocation", checkpointPath)
+        .start()
+      spark.conf.set(SQLConf.SET_COMMAND_REJECTS_SPARK_CORE_CONFS.key, "true")
+      query
+    }
+  }
+
+  test("a stream whose conf restore fails after its query starts still registers and stops it") {
+    val (context, output) = settledWrite()
+    val rejectFlag = SQLConf.SET_COMMAND_REJECTS_SPARK_CORE_CONFS.key
+    val coreKey = config.CPUS_PER_TASK.key
+    val coreBefore = spark.conf.getOption(coreKey)
+    spark.conf.set(rejectFlag, "false")
+    val flow = new RestoreBreakingStream(context, output)
+    try {
+      flow.executeAsync()
+      assert(spark.conf.getOption(coreKey).contains("2"), "The restore did not fail.")
+      val query = flow.getStreamingQuery
+      assert(query.isActive, "The query did not start.")
+      flow.stop()
+      assert(!query.isActive, "stop() left the query running.")
+    } finally {
+      spark.conf.set(rejectFlag, "false")
+      coreBefore match {
+        case Some(value) => spark.conf.set(coreKey, value)
+        case None => spark.conf.unset(coreKey)
+      }
     }
   }
 }
