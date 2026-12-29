@@ -34,7 +34,6 @@ import com.google.common.util.concurrent.Uninterruptibles
 
 import org.apache.spark.internal.LogKeys
 import org.apache.spark.sql.catalyst.TableIdentifier
-import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.graph.TriggeredGraphExecution._
 import org.apache.spark.sql.pipelines.util.ExponentialBackoffStrategy
 import org.apache.spark.sql.streaming.Trigger
@@ -362,19 +361,7 @@ class TriggeredGraphExecution(
     }
     val prevFailureCount = failureTracker.get(flowIdentifier).map(_.numFailures).getOrElse(0)
     // Read once, so that the scheduler and the failure event agree on the limit.
-    // Unparsable limits can't be set at flow start either, so a retry would fail the same way.
-    val maxRetryAttempts =
-      try {
-        maxRetryAttemptsForFlow(flowIdentifier)
-      } catch {
-        case e: Throwable if !Utils.isFatalError(e) =>
-          logWarning(
-            log"Flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)} has an unparsable " +
-            log"${MDC(LogKeys.CONFIG, SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key)}, " +
-            log"so it has no retries left.",
-            e)
-          0
-      }
+    val maxRetryAttempts = maxRetryAttemptsForFlow(flowIdentifier)
     val flow = graphForExecution.resolvedFlow(flowIdentifier)
 
     failureTracker.put(
