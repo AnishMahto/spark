@@ -147,8 +147,10 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
         case exn: ExecutionException =>
           val cause = exn.getCause
           // An InterruptedException raised on a resolution thread is not the caller's. Rethrown
-          // here, it would read as one, so it is reported as a failure.
-          if (cause.isInstanceOf[InterruptedException]) {
+          // here, it would read as one, so it is reported as a failure. A serial resolution runs
+          // its tasks on the caller's thread, so there the interrupt is the caller's and is
+          // rethrown as is.
+          if (!disableParallelism && cause.isInstanceOf[InterruptedException]) {
             val failure = new IllegalStateException("A flow's resolution was interrupted.")
             failure.addSuppressed(cause)
             throw failure
