@@ -73,7 +73,7 @@ trait TestPipelineUpdateContextMixin {
    */
   protected def assertTerminalEvents(
       events: Seq[PipelineEvent],
-      flowNames: Seq[String] = Seq.empty,
+      flowNames: Seq[String],
       expectRunEvent: Boolean = true): Unit = {
     val terminals: Set[RunState] = Set(RunState.COMPLETED, RunState.FAILED, RunState.CANCELED)
     val terminalIndexes = events.indices.filter(i => events(i).details match {
