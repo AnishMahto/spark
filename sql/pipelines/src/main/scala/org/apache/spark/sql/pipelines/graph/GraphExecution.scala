@@ -160,7 +160,7 @@ abstract class GraphExecution(
     val flow = graphForExecution.flow(flowName)
     flow.sqlConf
       .get(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key)
-      // Parsed as Spark validated it, so a value that passed validation is read.
+      // Parsed with the entry's own converter, as Spark parses the value.
       .map(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.valueConverter) // Flow-level conf
       // Pipeline-level conf, else default flow retry limit
       .getOrElse(env.spark.sessionState.conf.maxFlowRetryAttempts)

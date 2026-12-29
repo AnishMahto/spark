@@ -10948,7 +10948,7 @@ object SQLConf {
       .internal()
       .doc(
         "Timeout in milliseconds for a wait on a flow's stop, which SDP cannot force to end. " +
-          "When a flow's stop runs out, the flow is FAILED and the run FAILED.")
+          "If the wait times out, the flow and the run are FAILED.")
       .version("4.1.0")
       .timeConf(TimeUnit.MILLISECONDS)
       .checkValue(v => v > 0L, "Termination timeout must be at least 1 millisecond.")
