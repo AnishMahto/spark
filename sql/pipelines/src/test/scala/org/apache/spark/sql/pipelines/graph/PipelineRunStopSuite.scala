@@ -1853,6 +1853,53 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("a caller's interrupt cuts a full refresh's reset short without waiting for it") {
+    resetGate()
+    releaseGate()
+    val input = newStreamingInput()
+    def pipeline: DataflowGraph =
+      streamingPipeline(input, uniqueTable("held_stream")).toDataflowGraph
+    val root = Files.createTempDirectory("cut-short-checkpoints").toFile.getCanonicalPath
+    val tableName = fullyQualifiedIdentifier(uniqueTable("held_stream")).quotedString
+    spark.conf.set("fs.file.impl", classOf[HoldingLocalFileSystem].getName)
+    spark.conf.set("fs.file.impl.disable.cache", "true")
+    try {
+      // A first run that completes, so that the full refresh has rows to truncate.
+      val firstRun = TestPipelineUpdateContext(spark, pipeline, root)
+      firstRun.pipelineExecution.runPipeline()
+      assert(runStates(firstRun) == Seq(RunState.COMPLETED))
+      assert(spark.table(tableName).count() > 0L, "The first run wrote no rows.")
+
+      val checkpointEntered = new CountDownLatch(1)
+      val releaseCheckpoint = new CountDownLatch(1)
+      PipelineRunStopSuite.holdCheckpointMkdirs = Some((checkpointEntered, releaseCheckpoint))
+      val fullRefresh =
+        TestPipelineUpdateContext(spark, pipeline, root, fullRefreshTables = AllTables)
+      val (runner, runError) = runInThread(fullRefresh.pipelineExecution.runPipeline())
+      try {
+        assert(
+          checkpointEntered.await(60, TimeUnit.SECONDS),
+          "The full refresh never reset a checkpoint.")
+        // The reset is still held, so the run must end from the interrupt alone.
+        runner.interrupt()
+        runner.join(60 * 1000)
+        assert(!runner.isAlive, "The run waited for the held reset.")
+        assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+        assert(runStates(fullRefresh) == Seq(RunState.CANCELED))
+        // The reset never reached the truncation, so the first run's rows remain.
+        assert(spark.table(tableName).count() > 0L, "The full refresh truncated the table.")
+      } finally {
+        releaseCheckpoint.countDown()
+        PipelineRunStopSuite.holdCheckpointMkdirs = None
+        runner.join(60 * 1000)
+      }
+    } finally {
+      spark.conf.unset("fs.file.impl")
+      spark.conf.unset("fs.file.impl.disable.cache")
+      PipelineRunStopSuite.holdCheckpointMkdirs = None
+    }
+  }
+
   test("a batch write that ends after the stop's deadline makes the run FAILED") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
