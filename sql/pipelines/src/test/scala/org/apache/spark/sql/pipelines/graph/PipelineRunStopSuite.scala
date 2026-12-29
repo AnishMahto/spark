@@ -569,6 +569,59 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("a failed stream records FAILED, and its termination records no COMPLETED") {
+    resetGate()
+    val input = newStreamingInput()
+    val flow = uniqueTable("failed_stream")
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      new TestGraphRegistrationContext(spark) {
+        registerTable(
+          flow,
+          query = Option(dfFlowFunc(input.toDF().filter(gatedFailingUdf(col("value"))))))
+      }.toDataflowGraph,
+      storageRoot)
+    val terminated = new CountDownLatch(1)
+    val listener = new StreamingQueryListener {
+      override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = {}
+      override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent): Unit = {}
+      override def onQueryTerminated(event: StreamingQueryListener.QueryTerminatedEvent): Unit =
+        terminated.countDown()
+    }
+    @volatile var statusesAtReport: Seq[FlowStatus] = Nil
+    PipelineRunStopSuite.failTasks = true
+    try {
+      withSQLConf(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
+        val graphExecution = new TriggeredGraphExecution(
+          initializeGraph(updateContext),
+          updateContext,
+          onCompletion = _ => statusesAtReport = progressOf(updateContext, flow))
+        graphExecution.start()
+        assert(
+          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+          "The stream never started.")
+        // Added after start(), so the run's stream listener is notified of the termination first.
+        spark.streams.addListener(listener)
+        releaseGate()
+        graphExecution.awaitCompletion()
+      }
+      assert(terminated.await(60, TimeUnit.SECONDS), "The stream's termination never arrived.")
+      val statusesAfter = progressOf(updateContext, flow)
+      assert(
+        statusesAtReport.contains(FlowStatus.FAILED) &&
+          !statusesAtReport.contains(FlowStatus.COMPLETED),
+        s"The run's end left $statusesAtReport.")
+      assert(
+        statusesAfter.contains(FlowStatus.FAILED) &&
+          !statusesAfter.contains(FlowStatus.COMPLETED),
+        s"The stream's termination left $statusesAfter.")
+      assertFinalEvents(statusesAtReport, statusesAfter)
+    } finally {
+      spark.streams.removeListener(listener)
+      PipelineRunStopSuite.failTasks = false
+    }
+  }
+
   test("a stop whose flow cannot be stopped reports FailureStoppingFlow") {
     resetGate()
     val input = newStreamingInput()
@@ -2216,6 +2269,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   /** Fails the micro-batch's tasks while `PipelineRunStopSuite.failTasks` is set. */
   private def failingWhileSetUdf = org.apache.spark.sql.functions.udf((_: Long) => {
+    if (PipelineRunStopSuite.failTasks) throw new IllegalStateException("The task fails.")
+    true
+  })
+
+  /** Holds the micro-batch at the gate, then fails it while `failTasks` is set. */
+  private def gatedFailingUdf = org.apache.spark.sql.functions.udf((_: Long) => {
+    PipelineRunStopSuite.entered.countDown()
+    PipelineRunStopSuite.gate.await(2, TimeUnit.MINUTES)
     if (PipelineRunStopSuite.failTasks) throw new IllegalStateException("The task fails.")
     true
   })
