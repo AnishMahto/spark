@@ -18,7 +18,7 @@
 package org.apache.spark.sql.pipelines.graph
 
 import java.util.UUID
-import java.util.concurrent.{CancellationException, TimeoutException, TimeUnit}
+import java.util.concurrent.{CancellationException, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
@@ -329,39 +329,19 @@ class BatchTableWrite(
 
   @volatile private var write: Option[Future[Unit]] = None
 
-  /** Cancels the write's jobs until it ends, up to the termination timeout. */
+  /**
+   * Cancels the write's running jobs once, then waits up to the termination timeout for the write
+   * to end.
+   */
   override def stop(): Unit = {
     super.stop()
-    val timeoutMs = spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
-    // Elapsed time is measured against the timeout, not a deadline: a timeout too large for a
-    // nanosecond count would overflow when added to a clock reading.
-    val start = System.nanoTime()
-    val timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-    // The write can submit a job after an earlier cancel, so one cancel is not enough. The deadline
-    // is checked before completion: a write that SDP does not see end before the deadline fails the
-    // stop, whether or not it stops later.
-    while (true) {
-      val nanosLeft = timeoutNanos - (System.nanoTime() - start)
-      if (nanosLeft < 0) {
-        throw new TimeoutException(s"Failed to stop the write of flow $identifier.")
-      }
-      val pending = write.filterNot(_.isCompleted)
-      if (pending.isEmpty) return
+    write.filterNot(_.isCompleted).foreach { pending =>
+      // cancelJobsWithTag cancels only jobs that are already running, so a job the write submits
+      // after this cancel runs on, and the wait below ends at the timeout.
       spark.sparkContext.cancelJobsWithTag(jobTag)
-      // Waits on the write itself, so its end is seen as soon as it happens. The wait is capped, so
-      // the cancel is sent again for a write that submits a job after an earlier cancel. Its length
-      // is taken after the cancel, so the wait does not run past the deadline.
-      val remaining = math.max(0L, timeoutNanos - (System.nanoTime() - start))
-      val wait = Duration(math.min(100000000L, remaining), TimeUnit.NANOSECONDS)
-      try ThreadUtils.awaitReady(pending.get, wait)
-      catch { case _: TimeoutException => }
-      // The end counts only if SDP observes it before the deadline, so the clock is read here.
-      if (pending.get.isCompleted) {
-        if (System.nanoTime() - start > timeoutNanos) {
-          throw new TimeoutException(s"Failed to stop the write of flow $identifier.")
-        }
-        return
-      }
+      val timeoutMs = spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
+      val timeout = Duration(TimeUnit.MILLISECONDS.toNanos(timeoutMs), TimeUnit.NANOSECONDS)
+      ThreadUtils.awaitReady(pending, timeout)
     }
   }
 
