@@ -1062,14 +1062,16 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   test("runPipeline returns after a stop once the flows have stopped and the run is CANCELED") {
     // The flow's start is held at its STARTING event, before the flow runs, so no flow stop is in
-    // progress while the run is held. The termination timeout is shorter than the wait below, so a
-    // report wait bounded by it would return before the run has reported.
+    // progress while the run is held. The test requests the stop only once runPipeline is in its
+    // report wait, and then holds the run past the termination timeout. A wait bounded by that
+    // timeout returns while the run is still held.
     val input = {
       import testImplicits._
       MemoryStream[Long]
     }
     val startHeld = new CountDownLatch(1)
     val releaseStart = new CountDownLatch(1)
+    val reportWaitEntered = new CountDownLatch(1)
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(uniqueTable("held_stream"), query = Option(dfFlowFunc(input.toDF())))
     }
@@ -1086,6 +1088,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
             super.recordStart(flowExecution)
           }
         }
+      // Counts the caller's entry into its report wait, before the wait starts.
+      override val pipelineExecution: PipelineExecution = new PipelineExecution(this) {
+        override private[sql] def awaitCompletion(): Unit = {
+          reportWaitEntered.countDown()
+          super.awaitCompletion()
+        }
+      }
     }
     @volatile var eventsAtReturn: Seq[PipelineEvent] = Nil
     @volatile var streamsActiveAtReturn = true
@@ -1097,9 +1106,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       }
       try {
         assert(startHeld.await(60, TimeUnit.SECONDS), "The flow's start was never reached.")
+        assert(
+          reportWaitEntered.await(60, TimeUnit.SECONDS),
+          "runPipeline never entered its report wait.")
         updateContext.pipelineExecution.requestStop()
-        // The run is held before the flow starts, so runPipeline must still be waiting for its
-        // report.
+        // The run stays held in its start, so runPipeline must still be waiting for its report.
         runner.join(2 * 1000)
         assert(runner.isAlive, "runPipeline returned before the run reported.")
       } finally {
