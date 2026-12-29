@@ -18,7 +18,6 @@
 package org.apache.spark.sql.pipelines.graph
 
 import java.util.concurrent.{CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
 
 import org.scalatest.time.{Seconds, Span}
 
@@ -1151,7 +1150,7 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
       unresolvedGraph.resolve(caseSensitive).validate(caseSensitive),
       updateContext)
 
-    val plannedFlows = new AtomicInteger()
+    @volatile var plannedNames = Seq.empty[String]
     var completions = Seq.empty[RunTerminationReason]
     // The limit admits all three flows into one batch, so the batch's later flows are the ones at
     // stake. The limit is read when the execution is constructed, so it is set around it.
@@ -1161,7 +1160,7 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
         updateContext,
         onCompletion = reason => completions = completions :+ reason) {
         override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
-          plannedFlows.incrementAndGet()
+          plannedNames = plannedNames :+ flow.displayName
           stop()
           super.planAndStartFlow(flow)
         }
@@ -1170,8 +1169,18 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
       execution.awaitCompletion()
     }
     assert(
-      plannedFlows.get() == 1,
-      s"The scheduler planned ${plannedFlows.get()} flows after a stop.")
+      plannedNames.size == 1,
+      s"The scheduler planned ${plannedNames.size} flows after a stop.")
     assert(completions == Seq(RunCanceled()), s"The run ended as $completions.")
+    // A flow the stop kept from starting records SKIPPED once, and nothing else.
+    val skipped = updateContext.eventBuffer.getEvents
+      .filter(_.details == FlowProgress(FlowStatus.SKIPPED))
+      .flatMap(_.origin.flowName)
+    val kept = resolvedGraph.resolvedFlows.map(_.displayName).filterNot(plannedNames.contains)
+    assert(kept.size == 2, s"The stop kept ${kept.size} flows from starting.")
+    kept.foreach { name =>
+      val count = skipped.count(_ == name)
+      assert(count == 1, s"The flow $name recorded $count SKIPPED events.")
+    }
   }
 }

@@ -505,6 +505,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         assertFinalEvents(
           progressAtTerminal(updateContext, uniqueTable("blocked_stream")),
           progressOf(updateContext, uniqueTable("blocked_stream")))
+        assertRunReportedAfterFinals(updateContext)
         assert(
           spark.streams.active.isEmpty,
           s"Streams are still active: ${spark.streams.active.toSeq}")
@@ -629,6 +630,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(!statuses.contains(FlowStatus.COMPLETED), s"The flow reported COMPLETED: $statuses.")
       // The stream's termination must add no event after the run reported.
       assertFinalEvents(atReport, progressOf(updateContext, uniqueTable("stopped_stream")))
+      assertRunReportedAfterFinals(updateContext)
     } finally {
       spark.streams.removeListener(listener)
     }
@@ -902,6 +904,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       Seq(uniqueTable("failed_a"), uniqueTable("failed_b"), uniqueTable("dependent_mv"))
     for (name <- flowNames) {
       assertFinalEvents(progressAtTerminal(updateContext, name), progressOf(updateContext, name))
+      assertRunReportedAfterFinals(updateContext)
     }
   }
 
@@ -981,6 +984,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       statuses.dropWhile(_ != FlowStatus.RUNNING) == Seq(FlowStatus.RUNNING, FlowStatus.STOPPED),
       s"The flow's events were $statuses.")
     assertFinalEvents(progressAtTerminal(updateContext, uniqueTable("running_mv")), statuses)
+    assertRunReportedAfterFinals(updateContext)
   }
 
   test("a fatal error in a flow's stop reports FailureStoppingFlow") {
@@ -1207,6 +1211,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assertFinalEvents(
         statusesAtCanceled,
         progressOf(updateContext, uniqueTable("blocked_stream")))
+      assertRunReportedAfterFinals(updateContext)
       assert(!streamsActiveAtReturn, "runPipeline returned while the stream was active.")
       assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
     } finally {
@@ -2169,6 +2174,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(!Thread.currentThread().isInterrupted, "The caller was interrupted.")
   }
 
+  private val finalStatuses: Set[FlowStatus] =
+    Set(FlowStatus.COMPLETED, FlowStatus.FAILED, FlowStatus.STOPPED, FlowStatus.SKIPPED)
+
   /** The statuses of one flow, in the order its events were recorded. */
   private def progressOf(
       updateContext: TestPipelineUpdateContext,
@@ -2194,33 +2202,48 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   /**
    * Checks a flow's final events. An attempt starts at QUEUED, or at a PLANNING or STARTING that
-   * follows a final event. Each attempt has at most one final event, which is its last event, and
-   * every attempt but the last has one. Nothing is recorded for the flow after the run reported.
+   * follows a final event. Each attempt, the last included, ends with exactly one final event, so
+   * a flow waiting to retry keeps the FAILED that ended its attempt. Nothing is recorded for the
+   * flow after the run reported.
    */
   private def assertFinalEvents(
       statusesAtReport: Seq[FlowStatus],
       statusesAfter: Seq[FlowStatus]): Unit = {
-    val finals: Set[FlowStatus] =
-      Set(FlowStatus.COMPLETED, FlowStatus.FAILED, FlowStatus.STOPPED, FlowStatus.SKIPPED)
     val starts: Set[FlowStatus] = Set(FlowStatus.PLANNING, FlowStatus.STARTING)
-    val started: Set[FlowStatus] =
-      Set(FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.RUNNING)
     val attempts = statusesAtReport.foldLeft(Vector.empty[Vector[FlowStatus]]) {
       case (done, status) if done.isEmpty => Vector(Vector(status))
-      case (done, status) if finals(done.last.last) && starts(status) => done :+ Vector(status)
+      case (done, status) if finalStatuses(done.last.last) && starts(status) =>
+        done :+ Vector(status)
       case (done, status) => done.init :+ (done.last :+ status)
     }
-    val wellFormed = attempts.zipWithIndex.forall { case (attempt, index) =>
-      val finalCount = attempt.count(finals)
-      // Only the last attempt may lack a final event, and only if it never started.
-      val mayLackFinal = index == attempts.size - 1 && !attempt.exists(started)
-      finalCount <= 1 && (finalCount == 0 || finals(attempt.last)) &&
-        (finalCount == 1 || mayLackFinal)
+    val wellFormed = attempts.nonEmpty && attempts.forall { attempt =>
+      attempt.count(finalStatuses) == 1 && finalStatuses(attempt.last)
     }
     assert(wellFormed, s"The flow's events at the report were $statusesAtReport.")
     assert(
       statusesAfter == statusesAtReport,
       s"A flow event arrived after the run reported: $statusesAfter.")
+  }
+
+  /**
+   * Checks the run's terminal events, for a run that reports through its pipeline. The run records
+   * exactly one, and it follows every flow's final event.
+   */
+  private def assertRunReportedAfterFinals(updateContext: TestPipelineUpdateContext): Unit = {
+    val events = updateContext.eventBuffer.getEvents.map(_.details)
+    val terminals: Set[RunState] = Set(RunState.COMPLETED, RunState.FAILED, RunState.CANCELED)
+    val terminalIndexes = events.indices.filter(i => events(i) match {
+      case RunProgress(state) => terminals(state)
+      case _ => false
+    })
+    assert(terminalIndexes.size == 1, s"The run recorded ${terminalIndexes.size} terminal events.")
+    val finalIndexes = events.indices.filter(i => events(i) match {
+      case FlowProgress(status) => finalStatuses(status)
+      case _ => false
+    })
+    assert(
+      finalIndexes.forall(_ < terminalIndexes.head),
+      "A flow's final event came after the run's terminal event.")
   }
 
   /** The messages of a flow's SKIPPED events, in order. */
