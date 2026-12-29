@@ -522,36 +522,20 @@ class TriggeredGraphExecution(
     stopOutcomes.collectFirst { case (_, Failure(e)) => e }.foreach { e =>
       throw Option(e.getCause).getOrElse(e)
     }
-    ended.foreach(flowIdentifier => recordDuringStop(flowIdentifier)(recordEnded(flowIdentifier)))
+    ended.foreach(recordEnded)
     // A flow waiting to retry keeps its last FAILED event. Its retry never started, and the run's
     // CANCELED says so.
     flowsWithState(StreamState.QUEUED).foreach { flowIdentifier =>
       pipelineState.put(flowIdentifier, StreamState.SKIPPED)
-      recordDuringStop(flowIdentifier) {
-        val flow = graphForExecution.resolvedFlow(flowIdentifier)
-        reason match {
-          case RunCanceled() => env.flowProgressEventLogger.recordSkippedOnStop(flow)
-          case _ => env.flowProgressEventLogger.recordSkippedOnFailure(flow)
-        }
+      val flow = graphForExecution.resolvedFlow(flowIdentifier)
+      reason match {
+        case RunCanceled() => env.flowProgressEventLogger.recordSkippedOnStop(flow)
+        case _ => env.flowProgressEventLogger.recordSkippedOnFailure(flow)
       }
     }
 
-    // The outcome depends only on the flows' stops, so a recording above that threw does not
-    // change it.
     if (flowsFailedToStop.nonEmpty) {
       throw RunTerminationException(FailureStoppingFlow(flowsFailedToStop))
-    }
-  }
-
-  /**
-   * Records an event while a stop is in progress. A callback that throws is logged, and does not
-   * change the run's outcome, which the stop of the flows decides.
-   */
-  private def recordDuringStop(flowIdentifier: TableIdentifier)(record: => Unit): Unit = {
-    try record catch {
-      case e: Throwable if !Utils.isFatalError(e) =>
-        logWarning(
-          log"Failed to record an event of flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)}", e)
     }
   }
 
