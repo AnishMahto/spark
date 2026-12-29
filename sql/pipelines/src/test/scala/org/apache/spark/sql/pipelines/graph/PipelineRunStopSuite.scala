@@ -1119,35 +1119,46 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("runPipeline returns after a stop once the flows have stopped and the run is CANCELED") {
-    // The offset read ignores interrupts and holds until the gate is released, so the flow's stop
-    // waits for it. runPipeline must wait for that stop, and not return before it.
-    resetGate()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(
-        uniqueTable("held_stream"),
-        query = Option(dfFlowFunc(spark.readStream
-          .format(classOf[UninterruptibleOffsetSourceProvider].getName)
-          .load())))
+    // The flow's start is held at its STARTING event, before the flow runs, so no flow stop is in
+    // progress while the run is held. The termination timeout is shorter than the wait below, so a
+    // report wait bounded by it would return before the run has reported.
+    val input = {
+      import testImplicits._
+      MemoryStream[Long]
     }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val startHeld = new CountDownLatch(1)
+    val releaseStart = new CountDownLatch(1)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(uniqueTable("held_stream"), query = Option(dfFlowFunc(input.toDF())))
+    }
+    val updateContext = new TestPipelineUpdateContext(
+      spark,
+      pipelineDef.toDataflowGraph,
+      storageRoot) {
+      override val eventCallback: PipelineEvent => Unit = { event =>
+        eventBuffer.addEvent(event)
+        if (event.details == FlowProgress(FlowStatus.STARTING)) {
+          startHeld.countDown()
+          releaseStart.await(60, TimeUnit.SECONDS)
+        }
+      }
+    }
     @volatile var eventsAtReturn: Seq[PipelineEvent] = Nil
     @volatile var streamsActiveAtReturn = true
-    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "60000") {
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "500") {
       val (runner, runError) = runInThread {
         updateContext.pipelineExecution.runPipeline()
         eventsAtReturn = updateContext.eventBuffer.getEvents
         streamsActiveAtReturn = spark.streams.active.nonEmpty
       }
       try {
-        assert(
-          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
-          "The stream never started.")
+        assert(startHeld.await(60, TimeUnit.SECONDS), "The flow's start was never reached.")
         updateContext.pipelineExecution.requestStop()
-        // The flow's stop is held, so runPipeline must still be waiting for it.
-        runner.join(10 * 1000)
-        assert(runner.isAlive, "runPipeline returned while the flow's stop was held.")
+        // The run is held in the flow's start, so runPipeline must still be waiting for its report.
+        runner.join(2 * 1000)
+        assert(runner.isAlive, "runPipeline returned before the run reported.")
       } finally {
-        releaseGate()
+        releaseStart.countDown()
         runner.join(60 * 1000)
       }
       assert(!runner.isAlive, "runPipeline did not return after the stop.")
