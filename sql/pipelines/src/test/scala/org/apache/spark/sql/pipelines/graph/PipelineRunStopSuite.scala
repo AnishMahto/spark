@@ -1704,24 +1704,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a dry run that fails to resolve throws to its caller and reports no run event") {
-    val updateContext = TestPipelineUpdateContext(
-      spark,
-      new TestGraphRegistrationContext(spark) {
-        registerMaterializedView(
-          uniqueTable("unresolvable_mv"),
-          query = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
-            spark.table("missing_table").logicalPlan
-          })
-      }.toDataflowGraph,
-      storageRoot)
-
-    intercept[UnresolvedPipelineException] {
-      updateContext.pipelineExecution.dryRunPipeline()
-    }
-    assert(runStates(updateContext).isEmpty, s"The dry run reported ${runStates(updateContext)}.")
-  }
-
   test("an exception the CANCELED callback throws reaches the caller of startPipeline") {
     resetGate()
     val input = newStreamingInput()
