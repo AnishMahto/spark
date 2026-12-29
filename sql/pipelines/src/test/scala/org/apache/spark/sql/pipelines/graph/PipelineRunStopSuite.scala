@@ -426,7 +426,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
             Seq(FlowStatus.RUNNING, FlowStatus.STOPPED),
           s"The flow's events were $statuses.")
         assertFinalEvents(progressAtTerminal(updateContext, uniqueTable("blocked_mv")), statuses)
-        assertRunReportedAfterFinals(updateContext)
+        assertTerminalEvents(updateContext.eventBuffer.getEvents)
         // The write is still held, so only the stop's cancel can have ended the job by now.
         awaitCondition("The run's batch job is still running after the stop.")(
           runJobs.forall(!spark.sparkContext.statusTracker.getActiveJobIds().contains(_))
@@ -561,7 +561,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         assertFinalEvents(
           progressAtTerminal(updateContext, uniqueTable("blocked_stream")),
           progressOf(updateContext, uniqueTable("blocked_stream")))
-        assertRunReportedAfterFinals(updateContext)
+        assertTerminalEvents(updateContext.eventBuffer.getEvents)
         assert(
           spark.streams.active.isEmpty,
           s"Streams are still active: ${spark.streams.active.toSeq}")
@@ -628,7 +628,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(!statuses.contains(FlowStatus.COMPLETED), s"The flow reported COMPLETED: $statuses.")
       // The stream's termination must add no event after the run reported.
       assertFinalEvents(atReport, progressOf(updateContext, uniqueTable("stopped_stream")))
-      assertRunReportedAfterFinals(updateContext)
+      assertTerminalEvents(updateContext.eventBuffer.getEvents)
     } finally {
       spark.streams.removeListener(listener)
     }
@@ -903,7 +903,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       Seq(uniqueTable("failed_a"), uniqueTable("failed_b"), uniqueTable("dependent_mv"))
     for (name <- flowNames) {
       assertFinalEvents(progressAtTerminal(updateContext, name), progressOf(updateContext, name))
-      assertRunReportedAfterFinals(updateContext)
+      assertTerminalEvents(updateContext.eventBuffer.getEvents)
     }
   }
 
@@ -1132,10 +1132,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(!runner.isAlive, "runPipeline did not return after the stop.")
       assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
     }
-    val stopped = eventsAtReturn.indexWhere(_.details == FlowProgress(FlowStatus.STOPPED))
-    val canceled = eventsAtReturn.indexWhere(_.details == RunProgress(RunState.CANCELED))
-    assert(stopped >= 0, "runPipeline returned before the flow's stop was reported.")
-    assert(canceled > stopped, "The CANCELED run event did not follow the flow's stop.")
+    val heldStream = fullyQualifiedIdentifier(uniqueTable("held_stream")).unquotedString
+    assertTerminalEvents(eventsAtReturn, Seq(heldStream))
+    assert(
+      eventsAtReturn.exists(_.details == FlowProgress(FlowStatus.STOPPED)),
+      "runPipeline returned before the flow's stop was reported.")
+    assert(
+      eventsAtReturn.exists(_.details == RunProgress(RunState.CANCELED)),
+      "The run did not end CANCELED.")
     assert(!streamsActiveAtReturn, "runPipeline returned while the stream was active.")
   }
 
@@ -1214,7 +1218,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assertFinalEvents(
         statusesAtCanceled,
         progressOf(updateContext, uniqueTable("blocked_stream")))
-      assertRunReportedAfterFinals(updateContext)
+      assertTerminalEvents(updateContext.eventBuffer.getEvents)
       assert(!streamsActiveAtReturn, "runPipeline returned while the stream was active.")
       assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
     } finally {
@@ -2218,9 +2222,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(!Thread.currentThread().isInterrupted, "The caller was interrupted.")
   }
 
-  private val finalStatuses: Set[FlowStatus] =
-    Set(FlowStatus.COMPLETED, FlowStatus.FAILED, FlowStatus.STOPPED, FlowStatus.SKIPPED)
-
   /** The statuses of one flow, in the order its events were recorded. */
   private def progressOf(
       updateContext: TestPipelineUpdateContext,
@@ -2253,41 +2254,12 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   private def assertFinalEvents(
       statusesAtReport: Seq[FlowStatus],
       statusesAfter: Seq[FlowStatus]): Unit = {
-    val starts: Set[FlowStatus] = Set(FlowStatus.PLANNING, FlowStatus.STARTING)
-    val attempts = statusesAtReport.foldLeft(Vector.empty[Vector[FlowStatus]]) {
-      case (done, status) if done.isEmpty => Vector(Vector(status))
-      case (done, status) if finalStatuses(done.last.last) && starts(status) =>
-        done :+ Vector(status)
-      case (done, status) => done.init :+ (done.last :+ status)
-    }
-    val wellFormed = attempts.nonEmpty && attempts.forall { attempt =>
-      attempt.count(finalStatuses) == 1 && finalStatuses(attempt.last)
-    }
-    assert(wellFormed, s"The flow's events at the report were $statusesAtReport.")
+    assert(
+      attemptsEndFinal(statusesAtReport),
+      s"The flow's events at the report were $statusesAtReport.")
     assert(
       statusesAfter == statusesAtReport,
       s"A flow event arrived after the run reported: $statusesAfter.")
-  }
-
-  /**
-   * Checks the run's terminal events, for a run that reports through its pipeline. The run records
-   * exactly one, and it follows every flow's final event.
-   */
-  private def assertRunReportedAfterFinals(updateContext: TestPipelineUpdateContext): Unit = {
-    val events = updateContext.eventBuffer.getEvents.map(_.details)
-    val terminals: Set[RunState] = Set(RunState.COMPLETED, RunState.FAILED, RunState.CANCELED)
-    val terminalIndexes = events.indices.filter(i => events(i) match {
-      case RunProgress(state) => terminals(state)
-      case _ => false
-    })
-    assert(terminalIndexes.size == 1, s"The run recorded ${terminalIndexes.size} terminal events.")
-    val finalIndexes = events.indices.filter(i => events(i) match {
-      case FlowProgress(status) => finalStatuses(status)
-      case _ => false
-    })
-    assert(
-      finalIndexes.forall(_ < terminalIndexes.head),
-      "A flow's final event came after the run's terminal event.")
   }
 
   /** The messages of a flow's SKIPPED events, in order. */

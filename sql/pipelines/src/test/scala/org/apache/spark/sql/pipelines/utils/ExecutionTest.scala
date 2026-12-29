@@ -61,6 +61,67 @@ trait ExecutionTest
 
 trait TestPipelineUpdateContextMixin {
 
+  /** The statuses that end a flow's attempt. */
+  protected val finalStatuses: Set[FlowStatus] =
+    Set(FlowStatus.COMPLETED, FlowStatus.FAILED, FlowStatus.STOPPED, FlowStatus.SKIPPED)
+
+  /**
+   * Checks the events a run recorded. The run records one terminal event, and no flow event
+   * follows it. Each attempt of a named flow ends with exactly one final event, which is its last.
+   * A test that drives the scheduler alone records no run event, so it passes
+   * expectRunEvent = false.
+   */
+  protected def assertTerminalEvents(
+      events: Seq[PipelineEvent],
+      flowNames: Seq[String] = Seq.empty,
+      expectRunEvent: Boolean = true): Unit = {
+    val terminals: Set[RunState] = Set(RunState.COMPLETED, RunState.FAILED, RunState.CANCELED)
+    val terminalIndexes = events.indices.filter(i => events(i).details match {
+      case RunProgress(state) => terminals(state)
+      case _ => false
+    })
+    if (expectRunEvent) {
+      assert(
+        terminalIndexes.size == 1,
+        s"The run recorded ${terminalIndexes.size} terminal events.")
+    } else {
+      assert(terminalIndexes.isEmpty, s"The run recorded ${terminalIndexes.size} terminal events.")
+    }
+    val flowEventIndexes = events.indices.filter(i => events(i).details match {
+      case FlowProgress(_) => true
+      case _ => false
+    })
+    terminalIndexes.headOption.foreach { terminal =>
+      assert(
+        flowEventIndexes.forall(_ < terminal),
+        "A flow event came after the run's terminal event.")
+    }
+    flowNames.foreach { name =>
+      val statuses = events.collect {
+        case PipelineEvent(_, _, origin, _, _, FlowProgress(status), _)
+            if origin.flowName.contains(name) => status
+      }
+      assert(attemptsEndFinal(statuses), s"The flow $name's events were $statuses.")
+    }
+  }
+
+  /**
+   * Whether every attempt in the statuses ends with exactly one final status, which is its last.
+   * An attempt starts at QUEUED, or at a PLANNING or STARTING that follows a final status.
+   */
+  protected def attemptsEndFinal(statuses: Seq[FlowStatus]): Boolean = {
+    val starts: Set[FlowStatus] = Set(FlowStatus.PLANNING, FlowStatus.STARTING)
+    val attempts = statuses.foldLeft(Vector.empty[Vector[FlowStatus]]) {
+      case (done, status) if done.isEmpty => Vector(Vector(status))
+      case (done, status) if finalStatuses(done.last.last) && starts(status) =>
+        done :+ Vector(status)
+      case (done, status) => done.init :+ (done.last :+ status)
+    }
+    attempts.nonEmpty && attempts.forall { attempt =>
+      attempt.count(finalStatuses) == 1 && finalStatuses(attempt.last)
+    }
+  }
+
   /**
    * Waits for a run's report, and fails the test if the report does not come within a minute. A
    * report that never comes would otherwise hang the suite.

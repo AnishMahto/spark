@@ -1184,8 +1184,7 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
     // A flow the stop kept from starting ends with SKIPPED as its only final event.
     val kept = resolvedGraph.resolvedFlows.map(_.displayName).filterNot(plannedNames.contains)
     assert(kept.size == 2, s"The stop kept ${kept.size} flows from starting.")
-    val finalStatuses: Set[FlowStatus] =
-      Set(FlowStatus.COMPLETED, FlowStatus.FAILED, FlowStatus.STOPPED, FlowStatus.SKIPPED)
+    assertTerminalEvents(updateContext.eventBuffer.getEvents, kept, expectRunEvent = false)
     kept.foreach { name =>
       val finals = updateContext.eventBuffer.getEvents
         .filter(_.origin.flowName.contains(name))
