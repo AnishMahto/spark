@@ -18,6 +18,7 @@
 package org.apache.spark.sql.connect.pipelines
 
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 import scala.collection.mutable.ArrayBuffer
 
@@ -91,19 +92,18 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
       val tableB = s"b_$suffix"
       withRawBlockingStub { implicit stub =>
         val graphId = createDataflowGraph
+        val heldRow = registerHeldRowUdf()
         val pipeline = new TestPipelineDefinition(graphId) {
           createTable(
             name = tableA,
             outputType = proto.OutputType.MATERIALIZED_VIEW,
             sql = Some("SELECT * FROM RANGE(1)"))
-          // The stream's only row sleeps, so the run is still executing when it is stopped. The
-          // stop of the stream interrupts the sleep.
+          // The stream's only row waits at the gate, so the run is still executing when it is
+          // stopped. The stop of the stream interrupts the wait.
           createTable(
             name = tableB,
             outputType = proto.OutputType.TABLE,
-            sql = Some(
-              s"SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept " +
-                s"FROM STREAM $tableA"))
+            sql = Some(s"SELECT id, $heldRow(id) AS held FROM STREAM $tableA"))
         }
         registerPipelineOutputs(pipeline)
 
@@ -121,11 +121,15 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
               if (response.hasPipelineEventResult) {
                 val event = response.getPipelineEventResult.getEvent
                 if (event.getMessage.contains(s"Flow spark_catalog.default.$tableB is RUNNING")) {
+                  assert(
+                    SparkDeclarativePipelinesServerTest.heldEntered.await(60, TimeUnit.SECONDS),
+                    "The held row never reached the gate.")
                   stopRun(client)
                 }
               }
             }
           }
+          SparkDeclarativePipelinesServerTest.heldGate.countDown()
           // An interrupted caller can end the stream before its queued events drain, so the client
           // need not receive the flow events after a stop. The cancellation is what it must see.
           assert(

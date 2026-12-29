@@ -825,18 +825,18 @@ class SparkDeclarativePipelinesServerSuite
     val tableB = s"b_$suffix"
     withRawBlockingStub { implicit stub =>
       val graphId = createDataflowGraph
+      val heldRow = registerHeldRowUdf()
       val pipeline = new TestPipelineDefinition(graphId) {
         createTable(
           name = tableA,
           outputType = proto.OutputType.MATERIALIZED_VIEW,
           sql = Some("SELECT * FROM RANGE(1)"))
-        // The stream's only row sleeps, so the run is still executing when the session closes.
+        // The stream's only row waits at the gate, so the run is still executing when the session
+        // closes.
         createTable(
           name = tableB,
           outputType = proto.OutputType.TABLE,
-          sql = Some(
-            s"SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept " +
-              s"FROM STREAM $tableA"))
+          sql = Some(s"SELECT id, $heldRow(id) AS held FROM STREAM $tableA"))
       }
       registerPipelineOutputs(pipeline)
       val session = getDefaultSessionHolder.session
@@ -850,21 +850,12 @@ class SparkDeclarativePipelinesServerSuite
             .build()),
         operationId = operationId)
 
-      val streamRunning = new CountDownLatch(1)
       // The close ends the response stream, so the request is read on its own thread. Its error is
       // kept, and checked once the request has ended.
       val requestError = new AtomicReference[Throwable]()
       val requestThread = new Thread(() => {
         try {
-          val responseIterator = stub.executePlan(startRunRequest)
-          while (responseIterator.hasNext) {
-            val response = responseIterator.next()
-            if (response.hasPipelineEventResult &&
-                response.getPipelineEventResult.getEvent.getMessage
-                  .contains(s"Flow spark_catalog.default.$tableB is RUNNING")) {
-              streamRunning.countDown()
-            }
-          }
+          stub.executePlan(startRunRequest).forEachRemaining(_ => ())
         } catch {
           case e: Throwable => requestError.set(e)
         }
@@ -872,17 +863,27 @@ class SparkDeclarativePipelinesServerSuite
       requestThread.setDaemon(true)
       requestThread.start()
       try {
-        assert(streamRunning.await(60, TimeUnit.SECONDS), "The stream never started.")
+        assert(
+          SparkDeclarativePipelinesServerTest.heldEntered.await(60, TimeUnit.SECONDS),
+          "The held row never reached the gate.")
         val operation = SparkConnectService.executionManager
           .getExecuteHolder(ExecuteKey(defaultUserId, defaultSessionId, operationId))
           .getOrElse(fail("The StartRun operation is not registered."))
 
-        val closeStart = System.nanoTime()
-        SparkConnectService.sessionManager.closeSession(SessionKey(defaultUserId, defaultSessionId))
-        val closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStart)
-        // The stream sleeps for two minutes, so a close that waited for the run would take
-        // that long.
-        assert(closeMillis < 60 * 1000, s"Closing the session took $closeMillis ms.")
+        // The close runs on its own thread, so a close that waited for the held row fails here
+        // instead of hanging the test. Only the release in the finally block ends the row.
+        val closed = new CountDownLatch(1)
+        val closer = new Thread(() => {
+          try {
+            SparkConnectService.sessionManager
+              .closeSession(SessionKey(defaultUserId, defaultSessionId))
+          } finally {
+            closed.countDown()
+          }
+        })
+        closer.setDaemon(true)
+        closer.start()
+        assert(closed.await(60, TimeUnit.SECONDS), "Closing the session waited for the held run.")
 
         // The operation is closed only after its run reports, so the streams must be stopped by
         // then.
@@ -911,6 +912,7 @@ class SparkDeclarativePipelinesServerSuite
             fail(s"The request ended with $other, which is neither a disconnect nor a cancel.")
         }
       } finally {
+        SparkDeclarativePipelinesServerTest.heldGate.countDown()
         requestThread.join(60 * 1000)
       }
     }

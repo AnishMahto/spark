@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.connect.pipelines
 
+import java.util.concurrent.{CountDownLatch, TimeUnit}
+
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.SparkConf
@@ -27,6 +29,14 @@ import org.apache.spark.sql.connect.planner.SparkConnectPlanner
 import org.apache.spark.sql.connect.service.{SessionHolder, SessionKey, SparkConnectService}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.utils.{PipelineTest, StorageRootMixin}
+
+object SparkDeclarativePipelinesServerTest {
+  /** Counted down by the held row's UDF when the row reaches the gate. */
+  @volatile var heldEntered: CountDownLatch = new CountDownLatch(1)
+
+  /** Holds the held row until a test releases it, so a run stays executing without a sleep. */
+  @volatile var heldGate: CountDownLatch = new CountDownLatch(1)
+}
 
 class SparkDeclarativePipelinesServerTest extends SparkConnectServerTest with StorageRootMixin {
 
@@ -51,6 +61,21 @@ class SparkDeclarativePipelinesServerTest extends SparkConnectServerTest with St
   protected def getDefaultSessionHolder: SessionHolder = {
     SparkConnectService.sessionManager
       .getIsolatedSession(SessionKey(defaultUserId, defaultSessionId), None)
+  }
+
+  /**
+   * Registers, on the default session, a UDF that holds each row at the gate, and resets the gate.
+   * Returns the UDF's SQL name. The UDF runs in this JVM, so the test controls it directly.
+   */
+  protected def registerHeldRowUdf(): String = {
+    SparkDeclarativePipelinesServerTest.heldEntered = new CountDownLatch(1)
+    SparkDeclarativePipelinesServerTest.heldGate = new CountDownLatch(1)
+    getDefaultSessionHolder.session.udf.register("held_row", (value: Long) => {
+      SparkDeclarativePipelinesServerTest.heldEntered.countDown()
+      SparkDeclarativePipelinesServerTest.heldGate.await(2, TimeUnit.MINUTES)
+      value
+    })
+    "held_row"
   }
 
   def buildPlanFromPipelineCommand(command: sc.PipelineCommand): sc.Plan = {
