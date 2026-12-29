@@ -1069,13 +1069,15 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       spark,
       pipelineDef.toDataflowGraph,
       storageRoot) {
-      override val eventCallback: PipelineEvent => Unit = { event =>
-        eventBuffer.addEvent(event)
-        if (event.details == FlowProgress(FlowStatus.STARTING)) {
-          startHeld.countDown()
-          releaseStart.await(60, TimeUnit.SECONDS)
+      // The hold sits in the logger, before STARTING is recorded, so no callback blocks.
+      override lazy val flowProgressEventLogger: FlowProgressEventLogger =
+        new FlowProgressEventLogger(eventCallback = eventCallback) {
+          override def recordStart(flowExecution: FlowExecution): Unit = {
+            startHeld.countDown()
+            releaseStart.await(60, TimeUnit.SECONDS)
+            super.recordStart(flowExecution)
+          }
         }
-      }
     }
     @volatile var eventsAtReturn: Seq[PipelineEvent] = Nil
     @volatile var streamsActiveAtReturn = true
@@ -1088,7 +1090,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       try {
         assert(startHeld.await(60, TimeUnit.SECONDS), "The flow's start was never reached.")
         updateContext.pipelineExecution.requestStop()
-        // The run is held in the flow's start, so runPipeline must still be waiting for its report.
+        // The run is held before the flow starts, so runPipeline must still be waiting for its
+        // report.
         runner.join(2 * 1000)
         assert(runner.isAlive, "runPipeline returned before the run reported.")
       } finally {
