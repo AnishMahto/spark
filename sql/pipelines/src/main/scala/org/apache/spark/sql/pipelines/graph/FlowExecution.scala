@@ -336,8 +336,8 @@ class BatchTableWrite(
   override def stop(): Unit = {
     super.stop()
     write.filterNot(_.isCompleted).foreach { pending =>
-      // cancelJobsWithTag cancels only jobs that are already running, so a job the write submits
-      // after this cancel runs on, and the wait below ends at the timeout.
+      // cancelJobsWithTag cancels only jobs that are already running. A job the write submits after
+      // this cancel runs on, and the stop waits for the write to end, up to the timeout.
       spark.sparkContext.cancelJobsWithTag(jobTag)
       val timeoutMs = spark.sessionState.conf.timeoutMsForTerminationJoinAndLock
       val timeout = Duration(TimeUnit.MILLISECONDS.toNanos(timeoutMs), TimeUnit.NANOSECONDS)
