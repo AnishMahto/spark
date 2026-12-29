@@ -21,7 +21,7 @@ import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, 
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
@@ -276,21 +276,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val terminal = Seq(RunState.COMPLETED, RunState.FAILED, RunState.CANCELED)
     awaitCondition("The run did not report after its stop.")(
       runStates(updateContext).exists(terminal.contains))
-  }
-
-  private def runStates(updateContext: TestPipelineUpdateContext): Seq[RunState] = {
-    updateContext.eventBuffer.getEvents.map(_.details).collect { case RunProgress(state) => state }
-  }
-
-  /** Runs `body` on a new thread. Returns the thread and the exception `body` threw, if any. */
-  private def runInThread(body: => Unit): (Thread, AtomicReference[Throwable]) = {
-    val error = new AtomicReference[Throwable]()
-    val thread = new Thread(() => {
-      try body
-      catch { case e: Throwable => error.set(e) }
-    })
-    thread.start()
-    (thread, error)
   }
 
   test("a stop during a flow's startup stops the flow once its startup returns") {

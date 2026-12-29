@@ -17,6 +17,8 @@
 
 package org.apache.spark.sql.pipelines.utils
 
+import java.util.concurrent.atomic.AtomicReference
+
 import org.scalatest.Assertions.fail
 
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -86,6 +88,22 @@ trait TestPipelineUpdateContextMixin {
     override def flowProgressEventLogger: FlowProgressEventLogger = {
       new FlowProgressEventLogger(eventCallback = eventCallback)
     }
+  }
+
+  /** The run states the update context reported, in event order. */
+  protected def runStates(updateContext: TestPipelineUpdateContext): Seq[RunState] = {
+    updateContext.eventBuffer.getEvents.map(_.details).collect { case RunProgress(state) => state }
+  }
+
+  /** Runs `body` on a new thread. Returns the thread and the exception `body` threw, if any. */
+  protected def runInThread(body: => Unit): (Thread, AtomicReference[Throwable]) = {
+    val error = new AtomicReference[Throwable]()
+    val thread = new Thread(() => {
+      try body
+      catch { case e: Throwable => error.set(e) }
+    })
+    thread.start()
+    (thread, error)
   }
 }
 
