@@ -151,9 +151,7 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
           // its tasks on the caller's thread, so there the interrupt is the caller's and is
           // rethrown as is.
           if (!disableParallelism && cause.isInstanceOf[InterruptedException]) {
-            val failure = new IllegalStateException("A flow's resolution was interrupted.")
-            failure.addSuppressed(cause)
-            throw failure
+            throw new IllegalStateException("A flow's resolution was interrupted.", cause)
           }
           throw cause
       }
