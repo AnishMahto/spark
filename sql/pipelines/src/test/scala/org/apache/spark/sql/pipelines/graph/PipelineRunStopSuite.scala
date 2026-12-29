@@ -812,14 +812,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     graphExecution.start()
     awaitCondition("The stream never started.")(flows.contains(uniqueTable("completed_stream")))
     held = true
-    assert(
-      polls.await(60, TimeUnit.SECONDS),
-      "The scheduler never polled while the stream was held.")
+    val polled = polls.await(60, TimeUnit.SECONDS)
     assert(
       progressOf(updateContext, uniqueTable("completed_stream")) ==
         Seq(FlowStatus.QUEUED, FlowStatus.STARTING),
       s"A final event was recorded while the stream was held: " +
         s"${progressOf(updateContext, uniqueTable("completed_stream"))}.")
+    assert(polled, "The scheduler never polled while the stream was held.")
     flows(uniqueTable("completed_stream")).result.trySuccess(())
     awaitReport(graphExecution.awaitCompletion())
     assert(
@@ -865,14 +864,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     graphExecution.start()
     awaitCondition("The write never started.")(flows.contains(uniqueTable("completed_mv")))
     held = true
-    assert(
-      polls.await(60, TimeUnit.SECONDS),
-      "The scheduler never polled while the write was held.")
+    val polled = polls.await(60, TimeUnit.SECONDS)
     assert(
       progressOf(updateContext, uniqueTable("completed_mv")) ==
         Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING),
       s"A final event was recorded while the write was held: " +
         s"${progressOf(updateContext, uniqueTable("completed_mv"))}.")
+    assert(polled, "The scheduler never polled while the write was held.")
     flows(uniqueTable("completed_mv")).result.trySuccess(())
     awaitReport(graphExecution.awaitCompletion())
     assert(
