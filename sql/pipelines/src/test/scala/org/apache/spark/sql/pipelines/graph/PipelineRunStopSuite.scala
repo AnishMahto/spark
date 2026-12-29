@@ -384,7 +384,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       s"The run reported ${runStates(updateContext)}.")
   }
 
-  test("stopping a run cancels its running batch job") {
+  test("stopping a run cancels its running batch job and records RUNNING before STOPPED") {
     resetGate()
     CommitRecordingProtocol.reset()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
@@ -416,6 +416,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
         stopAndAwait(updateContext)
         val commitsAtReport = CommitRecordingProtocol.commits.get()
+        val statuses = progressOf(updateContext, uniqueTable("blocked_mv"))
+        assert(
+          statuses.dropWhile(_ != FlowStatus.RUNNING) ==
+            Seq(FlowStatus.RUNNING, FlowStatus.STOPPED),
+          s"The flow's events were $statuses.")
+        assertFinalEvents(progressAtTerminal(updateContext, uniqueTable("blocked_mv")), statuses)
+        assertRunReportedAfterFinals(updateContext)
         // The write is still held, so only the stop's cancel can have ended the job by now.
         awaitCondition("The run's batch job is still running after the stop.")(
           runJobs.forall(!spark.sparkContext.statusTracker.getActiveJobIds().contains(_))
@@ -951,36 +958,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(
       skipMessages.headOption.exists(_.endsWith("SKIPPED because the run was stopped.")),
       s"The skip events were $skipMessages.")
-  }
-
-  test("a batch write stopped while it runs records RUNNING before its STOPPED event") {
-    resetGate()
-    CommitRecordingProtocol.reset()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        uniqueTable("running_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
-      )
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    withSQLConf(
-        SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key -> classOf[CommitRecordingProtocol].getName) {
-      updateContext.pipelineExecution.startPipeline()
-      assert(
-        PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
-        "The batch job never started.")
-
-      stopAndAwait(updateContext)
-      val commitsAtReport = CommitRecordingProtocol.commits.get()
-
-      val statuses = progressOf(updateContext, uniqueTable("running_mv"))
-      assert(
-        statuses.dropWhile(_ != FlowStatus.RUNNING) == Seq(FlowStatus.RUNNING, FlowStatus.STOPPED),
-        s"The flow's events were $statuses.")
-      assertFinalEvents(progressAtTerminal(updateContext, uniqueTable("running_mv")), statuses)
-      assertRunReportedAfterFinals(updateContext)
-      releaseHeldWriteAndCheckCommits(commitsAtReport)
-    }
   }
 
   test("a fatal error in a flow's stop reports FailureStoppingFlow") {
