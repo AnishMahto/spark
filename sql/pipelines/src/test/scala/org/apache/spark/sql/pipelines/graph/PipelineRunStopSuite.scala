@@ -991,7 +991,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("a fatal error in a flow's stop reports FailureStoppingFlow") {
-    // A fatal error is best effort after it is raised, so the test checks only the outcome.
+    // The rule checked here: a stop that throws fails to stop, a fatal error included.
     resetGate()
     val fatalInput = newStreamingInput()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
