@@ -1228,6 +1228,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         status == FlowStatus.STARTING || status == FlowStatus.RUNNING
       }
       assert(started.isEmpty, s"A flow started: $started")
+      val queuedStatuses = progressOf(updateContext, uniqueTable("blocked_stream"))
+      assert(
+        queuedStatuses.contains(FlowStatus.SKIPPED),
+        s"The stop did not skip the queued flow: $queuedStatuses.")
       assert(spark.streams.active.isEmpty, "A stream started.")
     } finally {
       releaseStart.countDown()
