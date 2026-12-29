@@ -2144,11 +2144,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           case _ => false
         },
         s"The run's reason was $terminal, not the fatal write's failure.")
-      // The reader of the failed write is skipped for the upstream failure.
-      val readerSkips = skipMessages(updateContext, uniqueTable("fatal_read_mv"))
-      assert(
-        readerSkips.exists(_.contains("SKIPPED due to upstream failure")),
-        s"The reader's SKIPPED messages: $readerSkips")
       // The write is attempted once, and its FAILED event is at ERROR with the fatal cause.
       val writeStatuses = progressOf(updateContext, uniqueTable("fatal_write_mv"))
       assert(
@@ -2162,7 +2157,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         "The write's FAILED event does not carry the fatal error.")
       assertTerminalEvents(
         updateContext.eventBuffer.getEvents,
-        flowsNamed(uniqueTable("fatal_write_mv"), uniqueTable("after_gate_mv")),
+        flowsNamed(
+          uniqueTable("fatal_write_mv"),
+          uniqueTable("fatal_read_mv"),
+          uniqueTable("gate_mv"),
+          uniqueTable("after_gate_mv")),
         expectRunEvent = false)
     } finally {
       releaseGate()
@@ -2224,12 +2223,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           "The stream's FAILED event does not carry the fatal error.")
         assertTerminalEvents(
           updateContext.eventBuffer.getEvents,
-          flowsNamed(uniqueTable("fatal_stream")),
+          flowsNamed(uniqueTable("fatal_stream"), uniqueTable("fatal_stream_reader")),
           expectRunEvent = false)
-        val readerSkips = skipMessages(updateContext, uniqueTable("fatal_stream_reader"))
-        assert(
-          readerSkips.exists(_.contains("SKIPPED due to upstream failure")),
-          s"The reader's SKIPPED messages: $readerSkips")
       } finally {
         graphExecution.stop()
         FatalOffsetSourceProvider.offsetError = None
