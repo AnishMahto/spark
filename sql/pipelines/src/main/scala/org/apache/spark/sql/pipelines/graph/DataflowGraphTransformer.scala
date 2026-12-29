@@ -307,13 +307,7 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
         // outstanding > 0 guard is required, not redundant: the poll() drain above can take
         // outstanding to 0 with an empty queue, and then there is nothing to wait for - the loop
         // should just exit rather than block forever in take().
-        val finished = try completionService.take() catch {
-          case e: InterruptedException =>
-            // take() clears the flag. The caller's interrupt stays set for the caller.
-            Thread.currentThread().interrupt()
-            throw e
-        }
-        reap(finished)
+        reap(completionService.take())
       }
     }
 
