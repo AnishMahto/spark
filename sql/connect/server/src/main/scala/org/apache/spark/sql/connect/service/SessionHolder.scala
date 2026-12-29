@@ -431,9 +431,8 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
     }
 
     // Clean up all executions.
-    // After closedTimeMs is defined, SessionHolder.addExecuteHolder() will not allow new
-    // executions to be added for this session anymore. Because both
-    // SessionHolder.addExecuteHolder() and
+    // After closedTimeMs is defined, SessionHolder.addExecuteHolder() will not allow new executions
+    // to be added for this session anymore. Because both SessionHolder.addExecuteHolder() and
     // SparkConnectExecutionManager.removeAllExecutionsForSession() are executed under
     // executionsLock, this guarantees that removeAllExecutionsForSession triggered here will
     // remove all executions and no new executions will be added in the meanwhile.
@@ -571,10 +570,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
    * registers again only after its old run has ended. Used by tests, which need an open session.
    */
   def removeAllPipelineExecutions(): Unit = {
-    val runs = pipelineExecutions.synchronized {
-      pipelineExecutions.asScala.toList
-    }
-    runs.foreach { case (graphId, context) =>
+    pipelineExecutions.asScala.toList.foreach { case (graphId, context) =>
       context.pipelineExecution.requestStop()
       context.pipelineExecution.awaitReport()
       pipelineExecutions.remove(graphId, context)
