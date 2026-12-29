@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.connect.pipelines
 
+import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
@@ -79,6 +80,12 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
   }
 
   test("a stopped run ends the client's StartRun with the cancellation error") {
+    // The tables live in the shared warehouse, which outlives a run that was killed before
+    // its test dropped them. Each run names its tables uniquely, so a leftover table
+    // cannot fail a later run.
+    val suffix = UUID.randomUUID().toString.replace("-", "")
+    val tableA = s"a_$suffix"
+    val tableB = s"b_$suffix"
     Seq[(String, SparkConnectClient => Unit)](
       // Stops the run as closing the client's session does.
       "stop" -> (_ => getDefaultSessionHolder.removeAllPipelineExecutions()),
@@ -88,16 +95,17 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
         val graphId = createDataflowGraph
         val pipeline = new TestPipelineDefinition(graphId) {
           createTable(
-            name = "a",
+            name = tableA,
             outputType = proto.OutputType.MATERIALIZED_VIEW,
             sql = Some("SELECT * FROM RANGE(1)"))
           // The stream's only row sleeps, so the run is still executing when it is stopped. The
           // stop of the stream interrupts the sleep.
           createTable(
-            name = "b",
+            name = tableB,
             outputType = proto.OutputType.TABLE,
             sql = Some(
-              "SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept FROM STREAM a"))
+              s"SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept " +
+                s"FROM STREAM $tableA"))
         }
         registerPipelineOutputs(pipeline)
 
@@ -116,7 +124,7 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
               if (response.hasPipelineEventResult) {
                 val event = response.getPipelineEventResult.getEvent
                 capturedEvents.append(event)
-                if (event.getMessage.contains("Flow spark_catalog.default.b is RUNNING")) {
+                if (event.getMessage.contains(s"Flow spark_catalog.default.$tableB is RUNNING")) {
                   stopRun(client)
                 }
               }
@@ -127,7 +135,7 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
             s"After a $kind, the client got: $error")
           val messages = capturedEvents.map(_.getMessage)
           assert(
-            messages.exists(_.contains("spark_catalog.default.b' has STOPPED")),
+            messages.exists(_.contains(s"spark_catalog.default.$tableB' has STOPPED")),
             s"After a $kind, the client got no STOPPED event for the stream: $messages")
         }
       }
@@ -135,6 +143,12 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
   }
 
   test("a stopped run whose flow fails to stop ends the client's StartRun with the failure") {
+    // The tables live in the shared warehouse, which outlives a run that was killed before
+    // its test dropped them. Each run names its tables uniquely, so a leftover table
+    // cannot fail a later run.
+    val suffix = UUID.randomUUID().toString.replace("-", "")
+    val tableA = s"a_$suffix"
+    val tableB = s"b_$suffix"
     Seq[(String, SparkConnectClient => Unit, String)](
       // Removing the pipeline executions stops the run, and the run's failure is the request's
       // error.
@@ -147,14 +161,15 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
         val graphId = createDataflowGraph
         val pipeline = new TestPipelineDefinition(graphId) {
           createTable(
-            name = "a",
+            name = tableA,
             outputType = proto.OutputType.MATERIALIZED_VIEW,
             sql = Some("SELECT * FROM RANGE(1)"))
           createTable(
-            name = "b",
+            name = tableB,
             outputType = proto.OutputType.TABLE,
             sql = Some(
-              "SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept FROM STREAM a"))
+              s"SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept " +
+                s"FROM STREAM $tableA"))
         }
         registerPipelineOutputs(pipeline)
         val session = getDefaultSessionHolder.session
@@ -191,7 +206,7 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
                 if (response.hasPipelineEventResult) {
                   val event = response.getPipelineEventResult.getEvent
                   capturedEvents.append(event)
-                  if (event.getMessage.contains("Flow spark_catalog.default.b is RUNNING")) {
+                  if (event.getMessage.contains(s"Flow spark_catalog.default.$tableB is RUNNING")) {
                     stopRun(client)
                   }
                 }
@@ -200,11 +215,11 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
             val message = Option(error.getMessage).getOrElse("")
             assert(message.contains(expectedError), s"After a $kind, the client got: $error")
             if (kind == "pipeline removal") {
-              assert(message.contains("`default`.`b`"), s"The client got: $error")
+              assert(message.contains(s"`default`.`$tableB`"), s"The client got: $error")
             }
             val messages = capturedEvents.map(_.getMessage)
             assert(
-              messages.exists(_.contains("'spark_catalog.default.b' has failed to stop")),
+              messages.exists(_.contains(s"'spark_catalog.default.$tableB' has failed to stop")),
               s"After a $kind, the client got no event that the stream failed to stop: $messages")
           }
         } finally {
@@ -218,18 +233,25 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
   }
 
   test("releasing the client's session stops its run's stream without waiting for it") {
+    // The tables live in the shared warehouse, which outlives a run that was killed before
+    // its test dropped them. Each run names its tables uniquely, so a leftover table
+    // cannot fail a later run.
+    val suffix = UUID.randomUUID().toString.replace("-", "")
+    val tableA = s"a_$suffix"
+    val tableB = s"b_$suffix"
     withRawBlockingStub { implicit stub =>
       val graphId = createDataflowGraph
       val pipeline = new TestPipelineDefinition(graphId) {
         createTable(
-          name = "a",
+          name = tableA,
           outputType = proto.OutputType.MATERIALIZED_VIEW,
           sql = Some("SELECT * FROM RANGE(1)"))
         createTable(
-          name = "b",
+          name = tableB,
           outputType = proto.OutputType.TABLE,
           sql = Some(
-            "SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept FROM STREAM a"))
+            s"SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept " +
+              s"FROM STREAM $tableA"))
       }
       registerPipelineOutputs(pipeline)
       val session = getDefaultSessionHolder.session
@@ -248,7 +270,7 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
             val response = responseIterator.next()
             if (response.hasPipelineEventResult &&
                 response.getPipelineEventResult.getEvent.getMessage
-                  .contains("Flow spark_catalog.default.b is RUNNING")) {
+                  .contains(s"Flow spark_catalog.default.$tableB is RUNNING")) {
               val start = System.nanoTime()
               client.releaseSession()
               releaseMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)

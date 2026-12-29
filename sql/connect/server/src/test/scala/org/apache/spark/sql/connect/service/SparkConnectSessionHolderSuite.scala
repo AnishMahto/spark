@@ -888,12 +888,15 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     (thread, error)
   }
   test("a removal from an open session returns only after the run reports") {
+    // The table lives in the shared warehouse, which outlives a run that was killed before
+    // its test dropped it, so each run names it uniquely.
+    val suffix = java.util.UUID.randomUUID().toString.replace("-", "")
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     sessionHolder.initializeSession()
     val storageRoot = "file://" + Files.createTempDirectory("removal-storage").toFile.getPath
     val setupHeld = new CountDownLatch(1)
     val releaseSetup = new CountDownLatch(1)
-    val setupGraph = batchGraph("removal_setup_table", () => {
+    val setupGraph = batchGraph(s"removal_setup_table_$suffix", () => {
       setupHeld.countDown()
       releaseSetup.await(60, TimeUnit.SECONDS)
       spark.range(1).logicalPlan
