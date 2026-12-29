@@ -167,8 +167,8 @@ class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
         reap(finished)
         finished = completionService.poll()
       }
-      // An interrupted caller starts no more flows, and its resolution ends at once. The tasks in
-      // flight finish on their own, since the pool is shut down without waiting for them.
+      // An interrupted caller's resolution ends at its next check. Tasks already submitted finish
+      // on their own, since the pool is shut down without waiting for them.
       if (Thread.currentThread().isInterrupted) {
         throw new InterruptedException("The caller of graph resolution was interrupted.")
       }
