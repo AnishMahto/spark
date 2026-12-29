@@ -409,46 +409,37 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       "Two runs' flow threads have the same name.")
   }
 
-  test("a termination timeout too large for a nanosecond count still ends the run as CANCELED") {
-    resetGate()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
+  test("a termination timeout too large for a finite duration still ends the run as CANCELED") {
+    val batch = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
         uniqueTable("blocked_mv"),
         query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
       )
     }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val largestTimeout = Long.MaxValue.toString
-    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> largestTimeout) {
-      updateContext.pipelineExecution.startPipeline()
-      assert(
-        PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
-        "The batch job never started.")
-      stopAndAwait(updateContext)
+    val stream = streamingPipeline(newStreamingInput(), uniqueTable("blocked_stream"))
+    Seq(batch -> false, stream -> true).foreach { case (pipelineDef, streaming) =>
+      resetGate()
+      val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+      withSQLConf(
+        SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> Long.MaxValue.toString) {
+        updateContext.pipelineExecution.startPipeline()
+        assert(
+          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+          "The flow never started.")
+        stopAndAwait(updateContext)
+      }
+      assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
+      if (streaming) {
+        val statuses = flowStatuses(updateContext)
+        assert(statuses.contains(FlowStatus.STOPPED), s"The flow ended as $statuses.")
+        assertFinalEvents(
+          progressAtTerminal(updateContext, uniqueTable("blocked_stream")),
+          progressOf(updateContext, uniqueTable("blocked_stream")))
+        assert(
+          spark.streams.active.isEmpty,
+          s"Streams are still active: ${spark.streams.active.toSeq}")
+      }
     }
-    assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
-  }
-
-  test("a streaming stop with a termination timeout too large for a finite duration succeeds") {
-    resetGate()
-    val input = newStreamingInput()
-    val pipelineDef = streamingPipeline(input, uniqueTable("blocked_stream"))
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val largestTimeout = Long.MaxValue.toString
-    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> largestTimeout) {
-      updateContext.pipelineExecution.startPipeline()
-      assert(
-        PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
-        "The stream never started.")
-      stopAndAwait(updateContext)
-    }
-    assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
-    val statuses = flowStatuses(updateContext)
-    assert(statuses.contains(FlowStatus.STOPPED), s"The flow ended as $statuses.")
-    assertFinalEvents(
-      progressAtTerminal(updateContext, uniqueTable("blocked_stream")),
-      progressOf(updateContext, uniqueTable("blocked_stream")))
-    assert(spark.streams.active.isEmpty, s"Streams are still active: ${spark.streams.active.toSeq}")
   }
 
   test("a stop before a batch write begins prevents the write") {
