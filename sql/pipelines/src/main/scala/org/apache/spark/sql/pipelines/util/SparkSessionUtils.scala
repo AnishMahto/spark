@@ -24,18 +24,19 @@ import org.apache.spark.util.Utils
 object SparkSessionUtils extends Logging {
 
   /**
-   * Sets all SQL configurations specified in `pairs`, calls `f`, and then restores all SQL
-   * configurations, in the reverse of the order they were set, so that each is restored under the
-   * confs it was set under. A restore that fails is logged, and the rest are still restored; a
-   * fatal error propagates.
+   * Sets all SQL configurations specified in `pairs`, calls `f`, and then restores them, in the
+   * reverse of the order they were set, so that each is restored under the confs it was set under.
+   * A set that is rejected still restores the confs set before it. A restore that fails is logged,
+   * and the rest are still restored; a fatal error propagates.
    */
   def withSqlConf[T](spark: SparkSession, pairs: (String, String)*)(f: => T): T = {
     val conf = spark.conf
     val (keys, values) = pairs.unzip
     val currentValues = keys.map(conf.getOption)
-    keys.lazyZip(values).foreach((k, v) => conf.set(k, v))
-    try f
-    finally {
+    try {
+      keys.lazyZip(values).foreach((k, v) => conf.set(k, v))
+      f
+    } finally {
       // A flow's work has started when `f` returns. A throw here would skip its registration and
       // leave the work unstoppable, so a failed restore is only logged.
       keys.zip(currentValues).reverse.foreach { case (key, current) =>
