@@ -1256,6 +1256,46 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(runStates(updateContext) == Seq(RunState.COMPLETED))
   }
 
+  test("a stop during a failed run's wind-down leaves its outcome FAILED") {
+    resetGate()
+    val input = newStreamingInput()
+    val updateContext = TestPipelineUpdateContext(
+      spark,
+      streamingPipeline(input, uniqueTable("held_stream")).toDataflowGraph,
+      storageRoot)
+    val stopEntered = new CountDownLatch(1)
+    val releaseStop = new CountDownLatch(1)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+      override def stopFlow(pf: FlowExecution): Unit = {
+        stopEntered.countDown()
+        releaseStop.await(60, TimeUnit.SECONDS)
+        super.stopFlow(pf)
+      }
+    }
+    // A negative poll interval fails the scheduler's loop after it starts the stream, so the run
+    // winds down with its outcome already decided as FAILED.
+    withSQLConf(SQLConf.PIPELINES_STREAM_STATE_POLLING_INTERVAL.key -> "-1") {
+      try {
+        graphExecution.start()
+        assert(stopEntered.await(60, TimeUnit.SECONDS), "The wind-down never stopped the stream.")
+        // The stop arrives while the wind-down holds the stream's stop.
+        graphExecution.stop()
+        releaseStop.countDown()
+        graphExecution.awaitCompletion()
+      } finally {
+        releaseStop.countDown()
+      }
+    }
+    assert(terminalReasons == Seq(UnexpectedRunFailure()), s"The run reported $terminalReasons.")
+    assert(
+      graphExecution.getRunTerminationReason == UnexpectedRunFailure(),
+      s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
+  }
+
   /** A logger whose queueing fails, so a run's graph is published and then its start fails. */
   test("a setup failure after a stop is requested reports CANCELED") {
     resetGate()
