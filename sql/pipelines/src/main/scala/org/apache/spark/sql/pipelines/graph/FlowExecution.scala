@@ -89,8 +89,7 @@ trait FlowExecution {
 
   /**
    * Returns true if and only if this `FlowExecution` has been completed with either success or an
-   * exception. For a stream, that is when its query has terminated, which Spark signals after the
-   * query's teardown.
+   * exception. For a stream, that is when its query has terminated.
    * Like `exception`, it reads the attempt's own future, not the status mapping of that future.
    */
   def isCompleted: Boolean = _attempt.exists(_.isCompleted)
