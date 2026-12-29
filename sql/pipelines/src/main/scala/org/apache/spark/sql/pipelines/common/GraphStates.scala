@@ -30,7 +30,8 @@ object FlowStatus {
   // This flow's update has failed. Additional information about the failure is present in the error
   // field.
   case object FAILED extends FlowStatus
-  // This flow's update was skipped because an upstream dependency failed.
+  // This flow was selected for the update, but no attempt of it started, for example because an
+  // upstream dependency failed.
   case object SKIPPED extends FlowStatus
   // This flow's query was stopped or canceled by a user action.
   case object STOPPED extends FlowStatus
