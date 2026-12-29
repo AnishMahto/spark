@@ -69,10 +69,9 @@ abstract class GraphExecution(
    *
    * A failure to start is thrown to the caller, which records it once.
    *
-   * @return None if the flow planner decided that there is no actual update required here.
-   *         Otherwise returns the corresponding physical flow.
+   * @return the started flow execution
    */
-  def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+  def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
     val flowExecution = flowPlanner.plan(
       flow = graphForExecution.resolvedFlow(flow.identifier)
     )
@@ -81,7 +80,7 @@ abstract class GraphExecution(
 
     flowExecution.executeAsync()
     flowExecutions.put(flow.identifier, flowExecution)
-    Option(flowExecution)
+    flowExecution
   }
 
   /**

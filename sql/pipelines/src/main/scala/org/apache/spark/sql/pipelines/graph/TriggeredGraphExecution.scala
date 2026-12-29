@@ -282,23 +282,9 @@ class TriggeredGraphExecution(
         logInfo(log"Starting flow ${MDC(LogKeys.FLOW_NAME, flow.identifier)}")
         env.flowProgressEventLogger.recordPlanningForBatchFlow(flow)
         try {
-          val flowStarted = planAndStartFlow(flow)
-          if (flowStarted.nonEmpty) {
-            pipelineState.put(flowIdentifier, StreamState.RUNNING)
-            logInfo(log"Flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)} started.")
-          } else {
-            if (flow.once) {
-              // ONCE flows are marked as IDLE in the event buffer for consistency with continuous
-              // execution where all unstarted flows are IDLE.
-              env.flowProgressEventLogger.recordIdle(flow)
-              pipelineState.put(flowIdentifier, StreamState.IDLE)
-              concurrencyLimit.release()
-            } else {
-              env.flowProgressEventLogger.recordSkipped(flow)
-              pipelineState.put(flowIdentifier, StreamState.SKIPPED)
-              concurrencyLimit.release()
-            }
-          }
+          planAndStartFlow(flow)
+          pipelineState.put(flowIdentifier, StreamState.RUNNING)
+          logInfo(log"Flow ${MDC(LogKeys.FLOW_NAME, flowIdentifier)} started.")
         } catch {
           // A failure to start is the flow's failure, recorded here once, at ERROR even when a
           // retry follows. Every throwable is one: an interrupt-type error need not come from an

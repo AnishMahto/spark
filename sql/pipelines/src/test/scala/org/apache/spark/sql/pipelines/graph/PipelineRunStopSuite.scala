@@ -315,7 +315,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         terminalReasons = terminalReasons :+ reason
         statusesAtReport = progressOf(updateContext, "blocked_stream")
       }) {
-      override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+      override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
         startupEntered.countDown()
         // Held until the stop is requested, so the stop arrives during the startup.
         try releaseStartup.await(60, TimeUnit.SECONDS)
@@ -803,7 +803,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           terminalReasons = terminalReasons :+ reason
           statusesAtReport = progressOf(updateContext, "retried_mv")
         }) {
-        override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+        override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
           throw new IllegalStateException("The flow failed to start.")
         }
       }
@@ -2081,7 +2081,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
             s"blocked_stream_$i" -> progressOf(updateContext, s"blocked_stream_$i")
           }.toMap
         }) {
-        override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+        override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
           val execution = streamWriteOf(
             updateContext,
             flow.identifier.table,
@@ -2090,7 +2090,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           updateContext.flowProgressEventLogger.recordStart(execution)
           flowExecutions.put(flow.identifier, execution)
           execution.executeAsync()
-          Option(execution)
+          execution
         }
       }
       try {
@@ -2290,7 +2290,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           terminalReasons = terminalReasons :+ reason
           statusesAtReport = progressOf(updateContext, "spaced_mv")
         }) {
-        override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+        override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
           // The first attempt fails to start, and its failure reads the retry limit.
           if (attempts.incrementAndGet() == 1) {
             throw new IllegalStateException("The flow failed to start.")
@@ -2332,7 +2332,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           interruptedAtReport = progressOf(updateContext, "interrupted_mv")
           independentAtReport = progressOf(updateContext, "independent_mv")
         }) {
-        override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+        override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
           // The first attempt's start throws on the scheduling thread, and the retry starts.
           if (flow.identifier == fullyQualifiedIdentifier("interrupted_mv") &&
               attempts.incrementAndGet() == 1) {
@@ -2383,7 +2383,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         resolvedGraph,
         updateContext,
         onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
-        override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+        override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
           if (flow.identifier == fullyQualifiedIdentifier("fatal_startup_mv")) {
             attempts.incrementAndGet()
             // scalastyle:off throwerror
