@@ -1618,6 +1618,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     // The interrupt must not wait for a resolution task that is still in flight, so the test
     // holds one. Its count does not depend on the resolution pool's size.
     val resolutionStarted = new AtomicInteger()
+    val resolutionCompleted = new AtomicInteger()
+    val resolutionInterrupted = new AtomicInteger()
     val releaseResolution = new CountDownLatch(1)
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       (1 to 2).foreach { i =>
@@ -1625,7 +1627,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           uniqueTable(s"held_table_$i"),
           query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
             resolutionStarted.incrementAndGet()
-            releaseResolution.await(60, TimeUnit.SECONDS)
+            try releaseResolution.await(60, TimeUnit.SECONDS)
+            catch { case _: InterruptedException => resolutionInterrupted.incrementAndGet() }
+            resolutionCompleted.incrementAndGet()
             spark.range(1).logicalPlan
           }))
       }
@@ -1645,6 +1649,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       releaseResolution.countDown()
       runner.join(60 * 1000)
     }
+    // Each held task that started is released, and it must complete without the interrupt.
+    awaitCondition("A held resolution task did not complete after its release.")(
+      resolutionStarted.get >= 1 && resolutionCompleted.get == resolutionStarted.get)
+    assert(resolutionInterrupted.get == 0, "The interrupt reached a held resolution task.")
   }
 
   test("an interrupted resolution visits no flow after the interrupt") {
