@@ -21,12 +21,15 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import scala.collection.mutable.ArrayBuffer
 
+import org.apache.hadoop.mapreduce.JobContext
+
 import org.apache.spark.SparkConf
 import org.apache.spark.connect.{proto => sc}
 import org.apache.spark.connect.proto.{PipelineCommand, PipelineEvent}
 import org.apache.spark.sql.connect.{SparkConnectServerTest, SparkConnectTestUtils}
 import org.apache.spark.sql.connect.planner.SparkConnectPlanner
 import org.apache.spark.sql.connect.service.{SessionHolder, SessionKey, SparkConnectService}
+import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.utils.{PipelineTest, StorageRootMixin}
 
@@ -36,6 +39,27 @@ object SparkDeclarativePipelinesServerTest {
 
   /** Holds the held row until a test releases it, so a run stays executing without a sleep. */
   @volatile var heldGate: CountDownLatch = new CountDownLatch(1)
+}
+
+/**
+ * A commit protocol whose job abort waits for the test's release. A canceled batch write aborts its
+ * job on its own thread, so the write, and the run's stop that waits for the write, stay held.
+ */
+class HeldAbortCommitProtocol(jobId: String, path: String, dynamicPartitionOverwrite: Boolean)
+    extends SQLHadoopMapReduceCommitProtocol(jobId, path, dynamicPartitionOverwrite) {
+  override def abortJob(jobContext: JobContext): Unit = {
+    HeldAbortCommitProtocol.entered.countDown()
+    HeldAbortCommitProtocol.gate.await()
+    super.abortJob(jobContext)
+  }
+}
+
+object HeldAbortCommitProtocol {
+  /** Counted down when a job's abort reaches the hold. */
+  @volatile var entered: CountDownLatch = new CountDownLatch(1)
+
+  /** Holds the abort until a test releases it, after the close it is checking has returned. */
+  @volatile var gate: CountDownLatch = new CountDownLatch(1)
 }
 
 class SparkDeclarativePipelinesServerTest extends SparkConnectServerTest with StorageRootMixin {

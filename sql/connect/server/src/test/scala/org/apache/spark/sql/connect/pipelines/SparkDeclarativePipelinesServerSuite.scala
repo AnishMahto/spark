@@ -859,9 +859,16 @@ class SparkDeclarativePipelinesServerSuite
       // A batch write's job is the run's work, so the jobs that were already active are excluded.
       val jobsBeforeRun = session.sparkContext.statusTracker.getActiveJobIds().toSet
       val timeoutKey = SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key
-      // A stop that the close waits for is bounded, so a batch job left running fails the test
-      // instead of the close's own wait.
-      if (!streaming) session.conf.set(timeoutKey, "10000")
+      val commitKey = SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key
+      if (!streaming) {
+        // A batch write's stop waits for the write's abort, which the test holds until the close
+        // has returned. The stop's timeout outlasts the close's deadline, so it cannot end the
+        // hold first.
+        session.conf.set(timeoutKey, "120000")
+        session.conf.set(commitKey, classOf[HeldAbortCommitProtocol].getName)
+        HeldAbortCommitProtocol.entered = new CountDownLatch(1)
+        HeldAbortCommitProtocol.gate = new CountDownLatch(1)
+      }
       val startRunRequest = buildExecutePlanRequest(
         buildStartRunPlan(
           proto.PipelineCommand.StartRun
@@ -899,8 +906,8 @@ class SparkDeclarativePipelinesServerSuite
           }
         }
 
-        // The close runs on its own thread, so a close that waited for the held row fails here
-        // instead of hanging the test. Only the release in the finally block ends the row.
+        // The close runs on its own thread, so a close that waited for the run fails here instead
+        // of hanging the test.
         val closed = new CountDownLatch(1)
         val closer = new Thread(() => {
           try {
@@ -913,6 +920,18 @@ class SparkDeclarativePipelinesServerSuite
         closer.setDaemon(true)
         closer.start()
         assert(closed.await(60, TimeUnit.SECONDS), "Closing the session waited for the held run.")
+        if (!streaming) {
+          // The job ends on its cancel, before the held abort, so its check precedes the release.
+          assert(
+            HeldAbortCommitProtocol.entered.await(60, TimeUnit.SECONDS),
+            "The canceled batch write did not reach its abort.")
+          eventuallyWithTimeout {
+            assert(
+              heldJobs.forall(!session.sparkContext.statusTracker.getActiveJobIds().contains(_)),
+              "The held batch write's job is still running after the close.")
+          }
+          HeldAbortCommitProtocol.gate.countDown()
+        }
 
         // The operation is closed only after its run reports, so the streams must be stopped by
         // then.
@@ -920,13 +939,6 @@ class SparkDeclarativePipelinesServerSuite
           assert(
             operation.eventsManager.status == ExecuteStatus.Closed,
             s"The operation is ${operation.eventsManager.status}.")
-        }
-        if (!streaming) {
-          eventuallyWithTimeout {
-            assert(
-              heldJobs.forall(!session.sparkContext.statusTracker.getActiveJobIds().contains(_)),
-              "The held batch write's job is still running after the run reported.")
-          }
         }
         assert(
           operation.eventsManager.terminationReason.contains(TerminationReason.Canceled),
@@ -949,8 +961,10 @@ class SparkDeclarativePipelinesServerSuite
         }
       } finally {
         SparkDeclarativePipelinesServerTest.heldGate.countDown()
+        HeldAbortCommitProtocol.gate.countDown()
         requestThread.join(60 * 1000)
         session.conf.unset(timeoutKey)
+        session.conf.unset(commitKey)
       }
     }
   }
