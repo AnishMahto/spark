@@ -19,8 +19,11 @@ package org.apache.spark.sql.connect.pipelines
 
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicReference
 
 import scala.jdk.CollectionConverters._
+
+import io.grpc.{Status, StatusRuntimeException}
 
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.{Expression, OutputType, PipelineCommand, PipelineCommandResult, Relation, UnresolvedTableValuedFunction}
@@ -848,7 +851,9 @@ class SparkDeclarativePipelinesServerSuite
         operationId = operationId)
 
       val streamRunning = new CountDownLatch(1)
-      // The close ends the response stream, so the request is read on its own thread.
+      // The close ends the response stream, so the request is read on its own thread. Its error is
+      // kept, and checked once the request has ended.
+      val requestError = new AtomicReference[Throwable]()
       val requestThread = new Thread(() => {
         try {
           val responseIterator = stub.executePlan(startRunRequest)
@@ -861,9 +866,7 @@ class SparkDeclarativePipelinesServerSuite
             }
           }
         } catch {
-          // The close ends the request with a disconnect error or the cancellation error. The
-          // test asserts on the operation's status instead.
-          case _: Throwable =>
+          case e: Throwable => requestError.set(e)
         }
       })
       requestThread.setDaemon(true)
@@ -895,6 +898,17 @@ class SparkDeclarativePipelinesServerSuite
         assert(
           session.streams.active.isEmpty,
           s"Streams are active after the run reported: ${session.streams.active.toSeq}")
+        requestThread.join(60 * 1000)
+        assert(!requestThread.isAlive, "The request did not end after the session closed.")
+        // The close may end the request with a disconnect or cancellation status, and nothing else.
+        requestError.get() match {
+          case null =>
+          case e: StatusRuntimeException =>
+            assert(
+              Set(Status.Code.CANCELLED, Status.Code.UNAVAILABLE).contains(e.getStatus.getCode),
+              s"The close ended the request with $e.")
+          case other => fail(s"The request failed with $other.")
+        }
       } finally {
         requestThread.join(60 * 1000)
       }
