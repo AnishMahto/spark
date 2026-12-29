@@ -1451,11 +1451,12 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   test("an interrupt during resolution ends the run as CANCELED with no flow events") {
     resetGate()
-    // Resolution runs ten flows at once, so the eleventh flow waits for a slot that never frees.
+    // The interrupt must not wait for a resolution task that is still in flight, so the test
+    // holds one. Its count does not depend on the resolution pool's size.
     val resolutionStarted = new AtomicInteger()
     val releaseResolution = new CountDownLatch(1)
     val pipelineDef = new TestGraphRegistrationContext(spark) {
-      (1 to 11).foreach { i =>
+      (1 to 2).foreach { i =>
         registerTable(
           uniqueTable(s"held_table_$i"),
           query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
@@ -1468,19 +1469,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
     try {
-      awaitCondition("The ten resolution tasks never started.")(resolutionStarted.get == 10)
+      awaitCondition("No resolution task started.")(resolutionStarted.get >= 1)
       runner.interrupt()
-      // The run must not wait for the held tasks, which are released only after this check.
+      // The run must not wait for the held task, which is released only after this check.
       runner.join(10 * 1000)
-      assert(!runner.isAlive, "runPipeline waited for the held resolution tasks.")
+      assert(!runner.isAlive, "runPipeline waited for the held resolution task.")
       assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
       assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
       assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
-      // The held tasks fill the pool, so a task submitted after the interrupt could not start
-      // here. The no-new-task rule is checked by the transformer-level test below.
-      assert(
-        resolutionStarted.get == 10,
-        s"A resolution task started after the interrupt: ${resolutionStarted.get}.")
     } finally {
       releaseResolution.countDown()
       runner.join(60 * 1000)
