@@ -18,6 +18,7 @@
 package org.apache.spark.sql.connect.pipelines
 
 import java.util.UUID
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 
 import scala.jdk.CollectionConverters._
 
@@ -25,7 +26,13 @@ import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.{Expression, OutputType, PipelineCommand, PipelineCommandResult, Relation, UnresolvedTableValuedFunction}
 import org.apache.spark.connect.proto.PipelineCommand.{DefineFlow, DefineOutput}
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.connect.service.{SessionKey, SparkConnectService}
+import org.apache.spark.sql.connect.service.{
+  ExecuteKey,
+  ExecuteStatus,
+  SessionKey,
+  SparkConnectService,
+  TerminationReason
+}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.autocdc.{ColumnSelection, UnqualifiedColumnName}
 import org.apache.spark.sql.pipelines.graph.AutoCdcFlow
@@ -803,6 +810,87 @@ class SparkDeclarativePipelinesServerSuite
       // Verify the graph is removed
       val graphsAfter = sessionHolder.dataflowGraphRegistry.getAllDataflowGraphs
       assert(graphsAfter.isEmpty, "Graph should be removed after session close")
+    }
+  }
+
+  test("closing a session returns while its run is held, and the run's operation is canceled") {
+    withRawBlockingStub { implicit stub =>
+      val graphId = createDataflowGraph
+      val pipeline = new TestPipelineDefinition(graphId) {
+        createTable(
+          name = "a",
+          outputType = proto.OutputType.MATERIALIZED_VIEW,
+          sql = Some("SELECT * FROM RANGE(1)"))
+        // The stream's only row sleeps, so the run is still executing when the session closes.
+        createTable(
+          name = "b",
+          outputType = proto.OutputType.TABLE,
+          sql = Some(
+            "SELECT id, reflect('java.lang.Thread', 'sleep', 120000L) AS slept FROM STREAM a"))
+      }
+      registerPipelineOutputs(pipeline)
+      val session = getDefaultSessionHolder.session
+      val operationId = UUID.randomUUID().toString
+      val startRunRequest = buildExecutePlanRequest(
+        buildStartRunPlan(
+          proto.PipelineCommand.StartRun
+            .newBuilder()
+            .setDataflowGraphId(graphId)
+            .setStorage(storageRoot)
+            .build()),
+        operationId = operationId)
+
+      val streamRunning = new CountDownLatch(1)
+      // The close ends the response stream, so the request is read on its own thread.
+      val requestThread = new Thread(() => {
+        try {
+          val responseIterator = stub.executePlan(startRunRequest)
+          while (responseIterator.hasNext) {
+            val response = responseIterator.next()
+            if (response.hasPipelineEventResult &&
+                response.getPipelineEventResult.getEvent.getMessage
+                  .contains("Flow spark_catalog.default.b is RUNNING")) {
+              streamRunning.countDown()
+            }
+          }
+        } catch {
+          // The close ends the request with a disconnect error or the cancellation error. The
+          // test asserts on the operation's status instead.
+          case _: Throwable =>
+        }
+      })
+      requestThread.setDaemon(true)
+      requestThread.start()
+      try {
+        assert(streamRunning.await(60, TimeUnit.SECONDS), "The stream never started.")
+        val operation = SparkConnectService.executionManager
+          .getExecuteHolder(ExecuteKey(defaultUserId, defaultSessionId, operationId))
+          .getOrElse(fail("The StartRun operation is not registered."))
+
+        val closeStart = System.nanoTime()
+        SparkConnectService.sessionManager.closeSession(SessionKey(defaultUserId, defaultSessionId))
+        val closeMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - closeStart)
+        // The stream sleeps for two minutes, so a close that waited for the run would take
+        // that long.
+        assert(closeMillis < 60 * 1000, s"Closing the session took $closeMillis ms.")
+
+        // The operation is closed only after its run reports, so the streams must be stopped by
+        // then.
+        eventuallyWithTimeout {
+          assert(
+            operation.eventsManager.status == ExecuteStatus.Closed,
+            s"The operation is ${operation.eventsManager.status}.")
+        }
+        assert(
+          operation.eventsManager.terminationReason.contains(TerminationReason.Canceled),
+          s"The operation ended as ${operation.eventsManager.terminationReason}.")
+        assert(operation.eventsManager.hasError.isEmpty, "The operation was recorded as failed.")
+        assert(
+          session.streams.active.isEmpty,
+          s"Streams are active after the run reported: ${session.streams.active.toSeq}")
+      } finally {
+        requestThread.join(60 * 1000)
+      }
     }
   }
 
