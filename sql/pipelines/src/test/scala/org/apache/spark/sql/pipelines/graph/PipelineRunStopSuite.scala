@@ -1946,7 +1946,18 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(
         readerSkips.exists(_.contains("SKIPPED due to upstream failure")),
         s"The reader's SKIPPED messages: $readerSkips")
-      assertFinalEvents(writeAtReport, progressOf(updateContext, uniqueTable("fatal_write_mv")))
+      // The write is attempted once, and its FAILED event is at ERROR with the fatal cause.
+      val writeStatuses = progressOf(updateContext, uniqueTable("fatal_write_mv"))
+      assert(
+        writeStatuses.count(_ == FlowStatus.STARTING) == 1,
+        s"The write's events were $writeStatuses.")
+      assert(
+        failureLevels(updateContext, uniqueTable("fatal_write_mv")) == Seq(EventLevel.ERROR),
+        "The write's FAILED event was not recorded once, at ERROR.")
+      assert(
+        failureCarries(updateContext, uniqueTable("fatal_write_mv"), fatal),
+        "The write's FAILED event does not carry the fatal error.")
+      assertFinalEvents(writeAtReport, writeStatuses)
       assertFinalEvents(readerAtReport, progressOf(updateContext, uniqueTable("after_gate_mv")))
     } finally {
       releaseGate()
