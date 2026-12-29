@@ -1160,7 +1160,7 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
         resolvedGraph,
         updateContext,
         onCompletion = reason => completions = completions :+ reason) {
-        override def planAndStartFlow(flow: ResolvedFlow): Option[FlowExecution] = {
+        override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
           plannedFlows.incrementAndGet()
           stop()
           super.planAndStartFlow(flow)
