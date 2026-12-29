@@ -21,7 +21,7 @@ import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, 
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
@@ -266,12 +266,29 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   /**
+   * Waits for a run's report, and fails the test if the report does not come within a minute. A
+   * report that never comes would otherwise hang the suite.
+   */
+  private def awaitReport(wait: => Unit): Unit = {
+    val failure = new AtomicReference[Throwable]()
+    val waiter = new Thread(() => {
+      try wait
+      catch { case e: Throwable => failure.set(e) }
+    }, "await-report")
+    waiter.setDaemon(true)
+    waiter.start()
+    waiter.join(TimeUnit.MINUTES.toMillis(1))
+    assert(!waiter.isAlive, "The run did not report within a minute.")
+    Option(failure.get()).foreach(throw _)
+  }
+
+  /**
    * Requests the stop of a started run, then waits for its control thread to report. A stop does
    * not wait, so a test that reads the run's outcome waits through this.
    */
   private def stopAndAwait(graphExecution: TriggeredGraphExecution): Unit = {
     graphExecution.stop()
-    graphExecution.awaitCompletion()
+    awaitReport(graphExecution.awaitCompletion())
   }
 
   /**
@@ -283,7 +300,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     updateContext.pipelineExecution.requestStop()
     // The control thread reports, then removes its listener, before it ends, so joining it is the
     // same end point that the stop used to wait for.
-    updateContext.pipelineExecution.awaitCompletion()
+    awaitReport(updateContext.pipelineExecution.awaitCompletion())
     val terminal = Seq(RunState.COMPLETED, RunState.FAILED, RunState.CANCELED)
     awaitCondition("The run did not report after its stop.")(
       runStates(updateContext).exists(terminal.contains))
@@ -322,7 +339,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
       graphExecution.stop()
       releaseStartup.countDown()
-      graphExecution.awaitCompletion()
+      awaitReport(graphExecution.awaitCompletion())
 
       assert(!startupInterrupted, "The stop interrupted the flow's startup.")
       // The flow is planned while the stop is requested, so it must end as STOPPED, once.
@@ -460,7 +477,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         spark.addTag(tagA)
         spark.interruptTag(tagA)
         spark.removeTag(tagA)
-        graphA.awaitCompletion()
+        awaitReport(graphA.awaitCompletion())
         assert(
           graphA.flowExecutions.get(fullyQualifiedIdentifier(heldA)).exists(_.exception.isDefined),
           "Run A's cancel did not reach its job.")
@@ -469,7 +486,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           "Run B's held job ended when run A's jobs were canceled.")
 
         PipelineRunStopSuite.overlapGate.countDown()
-        graphB.awaitCompletion()
+        awaitReport(graphB.awaitCompletion())
         assert(
           progressOf(runB, heldB).contains(FlowStatus.COMPLETED),
           s"Run B's flow events were ${progressOf(runB, heldB)}.")
@@ -670,7 +687,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         // Added after start(), so the run's stream listener is notified of the termination first.
         spark.streams.addListener(listener)
         releaseGate()
-        graphExecution.awaitCompletion()
+        awaitReport(graphExecution.awaitCompletion())
       }
       assert(terminated.await(60, TimeUnit.SECONDS), "The stream's termination never arrived.")
       val statusesAfter = progressOf(updateContext, flow)
@@ -767,7 +784,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         // The stop is requested and awaited without the run's own stop timeout, which is the
         // same as the flow's and would race with the report.
         graphExecution.stop()
-        graphExecution.awaitCompletion()
+        awaitReport(graphExecution.awaitCompletion())
         val expected =
           FailureStoppingFlow(Seq(fullyQualifiedIdentifier(uniqueTable("held_stream"))))
         assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
@@ -1087,7 +1104,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(!stopper.isAlive, "The stop did not return while the flow's stop was held.")
     } finally {
       releaseStop.countDown()
-      graphExecution.awaitCompletion()
+      awaitReport(graphExecution.awaitCompletion())
       releaseGate()
     }
     assert(stopError.get() == null, s"The stop failed: ${stopError.get()}")
@@ -1381,7 +1398,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         // The stop arrives while the wind-down holds the stream's stop.
         graphExecution.stop()
         releaseStop.countDown()
-        graphExecution.awaitCompletion()
+        awaitReport(graphExecution.awaitCompletion())
       } finally {
         releaseStop.countDown()
       }
@@ -2088,7 +2105,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           s"Only ${flowCount - stopsEntered.getCount} of $flowCount stops started while the " +
           "others were held.")
         releaseStops.countDown()
-        graphExecution.awaitCompletion()
+        awaitReport(graphExecution.awaitCompletion())
         (1 to flowCount).foreach { i =>
           val statuses = progressOf(updateContext, s"blocked_stream_$i")
           assert(statuses.last == FlowStatus.STOPPED, s"Flow $i recorded $statuses.")
@@ -2301,7 +2318,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         }
       }
       graphExecution.start()
-      graphExecution.awaitCompletion()
+      awaitReport(graphExecution.awaitCompletion())
     }
     assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
     val statuses = progressOf(updateContext, uniqueTable("spaced_mv"))
@@ -2348,7 +2365,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         }
       }
       graphExecution.start()
-      graphExecution.awaitCompletion()
+      awaitReport(graphExecution.awaitCompletion())
     }
     assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
     val statuses = progressOf(updateContext, uniqueTable("interrupted_mv"))
@@ -2401,7 +2418,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         }
       }
       graphExecution.start()
-      graphExecution.awaitCompletion()
+      awaitReport(graphExecution.awaitCompletion())
     }
     assert(
       terminalReasons.map(_.terminalState) == Seq(RunState.FAILED),
