@@ -35,12 +35,7 @@ import org.apache.spark.api.python.SimplePythonFunction
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.{IntegratedUDFTestUtils, Row}
 import org.apache.spark.sql.catalyst.expressions.Cast
-import org.apache.spark.sql.catalyst.plans.logical.{
-  Aggregate,
-  Filter,
-  Join,
-  SubqueryAlias
-}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Join, SubqueryAlias}
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.{PythonTestDepsChecker, SparkConnectTestUtils}
 import org.apache.spark.sql.connect.common.InvalidPlanInput
@@ -848,5 +843,4 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     }
     assertPlanCache(sessionHolder, Some(expected))
   }
-
 }
