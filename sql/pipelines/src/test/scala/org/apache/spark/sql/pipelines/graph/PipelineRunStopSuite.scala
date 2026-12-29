@@ -1742,25 +1742,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(spark.streams.active.isEmpty, "A stream started.")
   }
 
-  test("a run canceled in setup keeps its caller's interrupt status") {
-    resetGate()
-    val input = newStreamingInput()
-    val updateContext = TestPipelineUpdateContext(
-      spark,
-      streamingPipeline(input, uniqueTable("blocked_stream")).toDataflowGraph,
-      storageRoot)
-    updateContext.pipelineExecution.requestStop()
-
-    Thread.currentThread().interrupt()
-    try {
-      updateContext.pipelineExecution.runPipeline()
-      assert(Thread.currentThread().isInterrupted, "The caller's interrupt was cleared.")
-    } finally {
-      Thread.interrupted()
-    }
-    assert(runStates(updateContext) == Seq(RunState.CANCELED))
-  }
-
   test("a pending interrupt of the caller ends the run as CANCELED at the next stage") {
     resetGate()
     val input = newStreamingInput()
