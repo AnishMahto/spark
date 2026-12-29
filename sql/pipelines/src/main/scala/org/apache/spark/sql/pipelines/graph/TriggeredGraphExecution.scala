@@ -416,7 +416,7 @@ class TriggeredGraphExecution(
   /**
    * Record the specified flow as skipped. This is no-op if the flow is excluded in the refresh
    * selection, or was already skipped by an earlier upstream failure. Once a stop is requested, it
-   * is also a no-op, so that the wind-down skips the queued flow with the stop's reason. The stop
+   * is also a no-op, so that the wind-down skips the queued flow with the run's reason. The stop
    * can arrive at any point of the loop, so it is checked for each flow.
    */
   private def recordSkippedIfSelected(flowIdentifier: TableIdentifier): Unit = {
