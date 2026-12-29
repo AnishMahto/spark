@@ -17,10 +17,9 @@
 
 package org.apache.spark.sql.pipelines.util
 
-import scala.util.control.NonFatal
-
 import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.SparkSession
+import org.apache.spark.util.Utils
 
 object SparkSessionUtils extends Logging {
 
@@ -46,7 +45,7 @@ object SparkSessionUtils extends Logging {
             case None => conf.unset(key)
           }
         } catch {
-          case NonFatal(e) =>
+          case e: Throwable if !Utils.isFatalError(e) =>
             logWarning(
               log"Could not restore SQL conf ${MDC(LogKeys.CONFIG, key)}. It stays set.",
               e)
