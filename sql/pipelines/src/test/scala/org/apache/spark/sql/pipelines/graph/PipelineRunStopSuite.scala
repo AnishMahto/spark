@@ -24,7 +24,7 @@ import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.collection.concurrent.TrieMap
-import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.{ExecutionContext, Promise}
 import scala.concurrent.duration.Duration
 import scala.util.Try
 
@@ -35,7 +35,6 @@ import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.internal.io.FileCommitProtocol.TaskCommitMessage
 import org.apache.spark.sql.{DataFrame, SQLContext}
-import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability, TableProvider}
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
@@ -167,30 +166,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           awaitTerminationGate.foreach { gate =>
             assert(gate.await(60, TimeUnit.SECONDS), "The awaitTermination was never released.")
           }
-        }
-        try method.invoke(query, Option(args).getOrElse(Array.empty[AnyRef]): _*)
-        catch { case e: InvocationTargetException => throw e.getCause }
-      }
-    }
-    val queryClass = classOf[StreamingQuery]
-    Proxy.newProxyInstance(queryClass.getClassLoader, Array(queryClass), handler)
-      .asInstanceOf[StreamingQuery]
-  }
-
-  /**
-   * Returns the query as a proxy whose `stop` reports that it was entered and then holds until the
-   * gate is released. A held stop keeps its stop-pool thread, so a test can count the stops that
-   * have started while they are held.
-   */
-  private def queryWithHeldStop(
-      query: StreamingQuery,
-      entered: CountDownLatch,
-      gate: CountDownLatch): StreamingQuery = {
-    val handler = new InvocationHandler {
-      override def invoke(proxy: AnyRef, method: Method, args: Array[AnyRef]): AnyRef = {
-        if (method.getName == "stop" && method.getParameterCount == 0) {
-          entered.countDown()
-          assert(gate.await(60, TimeUnit.SECONDS), "The stop was never released.")
         }
         try method.invoke(query, Option(args).getOrElse(Array.empty[AnyRef]): _*)
         catch { case e: InvocationTargetException => throw e.getCause }
@@ -799,31 +774,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         "The stream was not classified as ended once its teardown ended.")
     }
     assert(execution.exception.isDefined, "The stream's failure was not recorded.")
-  }
-
-  /** Asserts that the scheduler has recorded no final event for the flow yet. */
-  private def assertNoFinalEvent(
-      updateContext: TestPipelineUpdateContext,
-      name: String,
-      held: String): Unit = {
-    val statuses = progressOf(updateContext, name)
-    assert(
-      !statuses.exists(finalStatuses),
-      s"A final event was recorded while the $held was held: $statuses.")
-  }
-
-  /**
-   * The stop signal the scheduler waits on between its polls. Once `held` is set, it counts two
-   * waits. A poll body runs between two waits, so the second count means a full poll ran while
-   * the test's hold was still closed.
-   */
-  private class PollCountingStopSignal extends CountDownLatch(1) {
-    @volatile var held = false
-    val pollsWhileHeld = new CountDownLatch(2)
-    override def await(timeout: Long, unit: TimeUnit): Boolean = {
-      if (held) pollsWhileHeld.countDown()
-      super.await(timeout, unit)
-    }
   }
 
   test("a successful stream records COMPLETED only once its attempt ends") {
@@ -2207,32 +2157,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         graphExecution.stop()
         FatalOffsetSourceProvider.offsetError = None
       }
-    }
-  }
-
-  /**
-   * A flow execution that the scheduler's stop ends. The stop records its entry, then waits for the
-   * test's release, so the test sees each stop start while the others are held. It runs no query.
-   */
-  private class ControlledFlowExecution(
-      val identifier: TableIdentifier,
-      val updateContext: PipelineUpdateContext,
-      stopEntered: CountDownLatch,
-      release: CountDownLatch)
-      extends FlowExecution {
-    private val attempt = Promise[Unit]()
-    override def getOrigin: QueryOrigin = QueryOrigin()
-    override def isStreaming: Boolean = true
-    override implicit def executionContext: ExecutionContext = ExecutionContext.parasitic
-    override def executeInternal(): Future[Unit] = attempt.future
-    // The scheduler never reads a flow's destination, and a controlled flow writes nothing.
-    override def destination: Output = null
-
-    override def stop(): Unit = {
-      super.stop()
-      stopEntered.countDown()
-      ExecutionTest.awaitRelease(release, "The stop hold")
-      attempt.trySuccess(())
     }
   }
 
