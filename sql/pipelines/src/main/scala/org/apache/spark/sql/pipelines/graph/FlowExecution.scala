@@ -197,12 +197,12 @@ object FlowExecution {
   }
 
   /**
-   * Runs `body` in a future that always completes, so that a waiter never waits for a body that has
-   * already exited. Scala's `Future` leaves it incomplete when `body` throws an error that
-   * `NonFatal` rejects, such as a `LinkageError`. The errors that a promise boxes in an
-   * `ExecutionException`, which hides them from `Utils.isFatalError`, are wrapped in a
-   * `SparkFatalException`: `Error`, `InterruptedException` and `ControlThrowable`. Other errors are
-   * passed as they are. `FlowExecution.exception` unwraps the wrapper.
+   * Runs `body` in a future that completes when `body` exits, for any error it throws, so that a
+   * waiter never waits for a body that has already exited. Scala's `Future` leaves it incomplete
+   * when `body` throws an error that `NonFatal` rejects, such as a `LinkageError`. The errors that
+   * a promise boxes in an `ExecutionException`, which hides them from `Utils.isFatalError`, are
+   * wrapped in a `SparkFatalException`: `Error`, `InterruptedException` and `ControlThrowable`.
+   * Other errors are passed as they are. `FlowExecution.exception` unwraps the wrapper.
    */
   private[graph] def completingFuture[T](
       spark: SparkSession)(body: => T)(implicit ec: ExecutionContext): Future[T] = {
