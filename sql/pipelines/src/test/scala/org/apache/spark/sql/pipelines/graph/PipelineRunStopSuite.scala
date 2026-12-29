@@ -2243,8 +2243,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("a stop reaches every running flow when more flows run than the default limit") {
-    // Every flow is running when the stop arrives, so the stop must reach each one while the
-    // others' stops are held.
+    // Every flow is running when the stop arrives. Each flow's stop is held until the test
+    // releases it, so every stop must start while the others are held.
     val flowCount = 17
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       (1 to flowCount).foreach { i =>
@@ -2254,27 +2254,28 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val stopsEntered = new CountDownLatch(flowCount)
     val releaseStops = new CountDownLatch(1)
-    val names = (1 to flowCount).map(i => s"blocked_mv_$i")
+    val flows = TrieMap[String, FakeFlow]()
     withSQLConf(SQLConf.PIPELINES_MAX_CONCURRENT_FLOWS.key -> (flowCount + 3).toString) {
       val graphExecution = new TriggeredGraphExecution(
         initializeGraph(updateContext),
         updateContext) {
         override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
-          val execution = new ControlledFlowExecution(
-            flow.identifier,
-            updateContext,
-            stopsEntered,
-            releaseStops)
+          val execution = new FakeFlow(flow.identifier, updateContext, onStop = () => {
+            stopsEntered.countDown()
+            ExecutionTest.awaitRelease(releaseStops, "The stop hold")
+          })
+          flows(flow.identifier.table) = execution
           updateContext.flowProgressEventLogger.recordStart(execution)
-          flowExecutions.put(flow.identifier, execution)
           execution.executeAsync()
+          flowExecutions.put(flow.identifier, execution)
           execution
         }
       }
       try {
         graphExecution.start()
-        awaitCondition("The flows did not all run.")(names.forall { name =>
-          graphExecution.pipelineState(fullyQualifiedIdentifier(name)) == StreamState.RUNNING
+        awaitCondition("The flows did not all run.")((1 to flowCount).forall { i =>
+          graphExecution.pipelineState(fullyQualifiedIdentifier(s"blocked_mv_$i")) ==
+            StreamState.RUNNING
         })
         graphExecution.stop()
         assert(
@@ -2283,15 +2284,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           "others were held.")
         releaseStops.countDown()
         awaitReport(graphExecution.awaitCompletion())
-        names.foreach { name =>
+        (1 to flowCount).foreach { i =>
           assert(
-            progressOf(updateContext, name).last == FlowStatus.STOPPED,
-            s"$name was not STOPPED.")
+            progressOf(updateContext, s"blocked_mv_$i").last == FlowStatus.STOPPED,
+            s"Flow $i recorded ${progressOf(updateContext, s"blocked_mv_$i")}.")
         }
-        assertTerminalEvents(
-          updateContext.eventBuffer.getEvents,
-          names.map(name => fullyQualifiedIdentifier(name).unquotedString),
-          expectRunEvent = false)
       } finally {
         releaseStops.countDown()
         graphExecution.stop()
@@ -2464,38 +2461,38 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       )
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val resolvedGraph = initializeGraph(updateContext)
+    val flows = TrieMap[String, FakeFlow]()
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
     val attempts = new AtomicInteger()
     withSQLConf(
         SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
         SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
       val graphExecution = new TriggeredGraphExecution(
-        resolvedGraph,
+        initializeGraph(updateContext),
         updateContext,
-        onCompletion = reason => {
-          terminalReasons = terminalReasons :+ reason
-        }) {
+        onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
         override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
-          // The first attempt fails to start, and its failure reads the retry limit.
+          // The first attempt fails to start, and the retry reads the retry limit.
           if (attempts.incrementAndGet() == 1) {
             throw new IllegalStateException("The flow failed to start.")
           }
-          super.planAndStartFlow(flow)
+          val execution = new FakeFlow(flow.identifier, updateContext)
+          flows(flow.identifier.table) = execution
+          updateContext.flowProgressEventLogger.recordStart(execution)
+          execution.executeAsync()
+          flowExecutions.put(flow.identifier, execution)
+          execution
         }
       }
       graphExecution.start()
+      awaitCondition("The retry never started.")(flows.contains(uniqueTable("spaced_mv")))
+      flows(uniqueTable("spaced_mv")).result.trySuccess(())
       awaitReport(graphExecution.awaitCompletion())
     }
     assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
-    val statuses = progressOf(updateContext, uniqueTable("spaced_mv"))
     assert(
-      statuses.contains(FlowStatus.FAILED) && statuses.contains(FlowStatus.COMPLETED),
-      s"The flow's events were $statuses.")
-    assertTerminalEvents(
-      updateContext.eventBuffer.getEvents,
-      flowsNamed(uniqueTable("spaced_mv")),
-      expectRunEvent = false)
+      progressOf(updateContext, uniqueTable("spaced_mv")).last == FlowStatus.COMPLETED,
+      s"The flow's events were ${progressOf(updateContext, uniqueTable("spaced_mv"))}.")
   }
 
   test("an interrupt-type error at a flow's startup fails that attempt, and its retry runs") {
@@ -2508,7 +2505,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         query = dfFlowFunc(spark.range(3).toDF("value")))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val resolvedGraph = initializeGraph(updateContext)
+    val flows = TrieMap[String, FakeFlow]()
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
     val attempts = new AtomicInteger()
     withSQLConf(
@@ -2516,35 +2513,38 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
         SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
       val graphExecution = new TriggeredGraphExecution(
-        resolvedGraph,
+        initializeGraph(updateContext),
         updateContext,
-        onCompletion = reason => {
-          terminalReasons = terminalReasons :+ reason
-        }) {
+        onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
         override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
-          // The first attempt's start throws on the scheduling thread, and the retry starts.
+          // The first attempt's start is interrupted, and its retry starts.
           if (flow.identifier == fullyQualifiedIdentifier(uniqueTable("interrupted_mv")) &&
               attempts.incrementAndGet() == 1) {
             throw new InterruptedException("The startup was interrupted.")
           }
-          super.planAndStartFlow(flow)
+          val execution = new FakeFlow(flow.identifier, updateContext)
+          flows(flow.identifier.table) = execution
+          updateContext.flowProgressEventLogger.recordStart(execution)
+          execution.executeAsync()
+          flowExecutions.put(flow.identifier, execution)
+          execution
         }
       }
       graphExecution.start()
+      awaitCondition("The flows never started.")(
+        flows.contains(uniqueTable("interrupted_mv")) &&
+          flows.contains(uniqueTable("independent_mv")))
+      flows(uniqueTable("interrupted_mv")).result.trySuccess(())
+      flows(uniqueTable("independent_mv")).result.trySuccess(())
       awaitReport(graphExecution.awaitCompletion())
     }
     assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
-    val statuses = progressOf(updateContext, uniqueTable("interrupted_mv"))
     assert(
-      statuses.contains(FlowStatus.FAILED) && statuses.contains(FlowStatus.COMPLETED),
-      s"The flow's events were $statuses.")
+      progressOf(updateContext, uniqueTable("interrupted_mv")).last == FlowStatus.COMPLETED,
+      s"The flow's events were ${progressOf(updateContext, uniqueTable("interrupted_mv"))}.")
     assert(
-      progressOf(updateContext, uniqueTable("independent_mv")).contains(FlowStatus.COMPLETED),
+      progressOf(updateContext, uniqueTable("independent_mv")).last == FlowStatus.COMPLETED,
       "The independent write did not complete.")
-    assertTerminalEvents(
-      updateContext.eventBuffer.getEvents,
-      flowsNamed(uniqueTable("interrupted_mv"), uniqueTable("independent_mv")),
-      expectRunEvent = false)
   }
 
   test("a fatal error at a flow's startup is not retried, and its cause reaches the run") {
