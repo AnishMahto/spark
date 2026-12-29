@@ -226,12 +226,6 @@ class TriggeredGraphExecution(
     // unable to run because we are at max concurrent execution will get priority on the next round.
     val runnableFlows: mutable.LinkedHashSet[TableIdentifier] = new mutable.LinkedHashSet()
 
-    // A negative wait returns at once, which would spin the loop, so the run fails instead.
-    val pollingInterval = env.spark.sessionState.conf.streamStatePollingInterval
-    require(
-      pollingInterval >= 0,
-      s"The stream state polling interval is negative: $pollingInterval.")
-
     while (!stopRequested && !allFlowsDone) {
       // The scheduling thread records the final event of each flow whose execution has ended. A
       // stop requested meanwhile leaves the rest to the wind-down.
@@ -320,6 +314,11 @@ class TriggeredGraphExecution(
       }
 
       // Wait for the configured polling interval to avoid busy-waiting and holding one CPU core.
+      // A negative wait returns at once, which would spin the loop, so the run fails instead.
+      val pollingInterval = env.spark.sessionState.conf.streamStatePollingInterval
+      require(
+        pollingInterval >= 0,
+        s"The stream state polling interval is negative: $pollingInterval.")
       stopSignal.await(pollingInterval, TimeUnit.SECONDS)
     }
     // The loop exits only when a stop was requested or every flow is done.
