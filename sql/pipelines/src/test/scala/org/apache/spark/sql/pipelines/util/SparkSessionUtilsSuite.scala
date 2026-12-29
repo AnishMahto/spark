@@ -17,7 +17,8 @@
 package org.apache.spark.sql.pipelines.util
 
 import org.apache.spark.internal.config
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.AnalysisException
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
 
 class SparkSessionUtilsSuite extends SharedSparkSession {
@@ -104,5 +105,21 @@ class SparkSessionUtilsSuite extends SharedSparkSession {
         restoreCoreConf(coreBefore)
       }
     }
+  }
+
+  test("a rejected override restores the overrides set before it") {
+    val partitionsBefore = spark.conf.getOption(partitionsKey)
+    // A static conf is rejected by RuntimeConfig.set, after the valid key before it is set.
+    intercept[AnalysisException] {
+      SparkSessionUtils.withSqlConf(
+        spark,
+        partitionsKey -> "7",
+        StaticSQLConf.WAREHOUSE_PATH.key -> "unused") {
+        42
+      }
+    }
+    assert(
+      spark.conf.getOption(partitionsKey) == partitionsBefore,
+      "The override set before the rejected one was not restored.")
   }
 }
