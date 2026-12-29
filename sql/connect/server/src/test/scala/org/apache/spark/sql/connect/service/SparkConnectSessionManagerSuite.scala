@@ -26,6 +26,8 @@ import org.scalatest.time.SpanSugar._
 import org.apache.spark.{SparkEnv, SparkException, SparkIllegalArgumentException, SparkSQLException}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.connect.config.Connect
+import org.apache.spark.sql.pipelines.graph.{DataflowGraph, PipelineUpdateContextImpl}
+import org.apache.spark.sql.pipelines.logging.PipelineEvent
 import org.apache.spark.sql.test.SharedSparkSession
 
 class SparkConnectSessionManagerSuite extends SharedSparkSession with SharedSparkConnectSession {
@@ -152,6 +154,24 @@ class SparkConnectSessionManagerSuite extends SharedSparkSession with SharedSpar
     assert(closedSessionInfo.isDefined)
     assert(closedSessionInfo.get.status == SessionStatus.Closed)
     assert(closedSessionInfo.get.closedTimeMs.isDefined)
+  }
+
+  test("Pipeline execution cache is cleared when the session holder is closed") {
+    val key = SessionKey("user", UUID.randomUUID().toString)
+    val sessionHolder = SparkConnectService.sessionManager.getOrCreateIsolatedSession(key, None)
+    val graphId = "test_graph"
+    val pipelineUpdateContext = new PipelineUpdateContextImpl(
+      new DataflowGraph(Seq(), Seq(), Seq(), Seq()),
+      (_: PipelineEvent) => None,
+      storageRoot = "file:///test_storage_root")
+    sessionHolder.cachePipelineExecution(graphId, pipelineUpdateContext)
+    assert(
+      sessionHolder.getPipelineExecution(graphId).nonEmpty,
+      "pipeline execution was not cached")
+    SparkConnectService.sessionManager.closeSession(sessionHolder.key)
+    assert(
+      sessionHolder.getPipelineExecution(graphId).isEmpty,
+      "pipeline execution was not removed")
   }
 
   test("baseSession allows creating sessions after default session is cleared") {
