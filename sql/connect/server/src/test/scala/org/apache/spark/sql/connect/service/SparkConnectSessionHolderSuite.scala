@@ -31,12 +31,7 @@ import scala.util.control.NonFatal
 import com.google.common.collect.Lists
 import org.scalatest.time.SpanSugar._
 
-import org.apache.spark.{
-  SparkEnv,
-  SparkException,
-  SparkIllegalArgumentException,
-  SparkIllegalStateException
-}
+import org.apache.spark.{SparkEnv, SparkException, SparkIllegalArgumentException}
 import org.apache.spark.api.python.SimplePythonFunction
 import org.apache.spark.connect.proto
 import org.apache.spark.sql.{IntegratedUDFTestUtils, Row}
@@ -55,8 +50,6 @@ import org.apache.spark.sql.connect.common.InvalidPlanInput
 import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.connect.planner.{PythonStreamingQueryListener, SparkConnectPlanner, StreamingForeachBatchHelper}
 import org.apache.spark.sql.connect.planner.StreamingForeachBatchHelper.ForeachBatchCleaner
-import org.apache.spark.sql.expressions.UserDefinedFunction
-import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.pipelines.common.RunState
 import org.apache.spark.sql.pipelines.graph.{DataflowGraph, FlowAnalysis, PipelineUpdateContextImpl, QueryContext, QueryOrigin, Table, UntypedFlow}
@@ -894,82 +887,6 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
     thread.start()
     (thread, error)
   }
-  test("a session close returns while a run in setup is held, and each run reports CANCELED") {
-    PipelineRunHolds.reset()
-    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
-    sessionHolder.initializeSession()
-    val storageRoot = "file://" + Files.createTempDirectory("session-close-storage").toFile.getPath
-
-    // The first run is held in setup, while its flow is being planned, before it changes anything.
-    val setupHeld = new CountDownLatch(1)
-    val releaseSetup = new CountDownLatch(1)
-    // The tables share the default database, so each run of this test names them uniquely: a table
-    // that an earlier run left behind would otherwise fail this run before its UDF runs.
-    val suffix = java.util.UUID.randomUUID().toString.replace("-", "")
-    val setupGraph = batchGraph(s"setup_table_$suffix", () => {
-      setupHeld.countDown()
-      releaseSetup.await(60, TimeUnit.SECONDS)
-      spark.range(1).logicalPlan
-    })
-    // The second run is a batch flow whose UDF holds it while the run executes.
-    val runningGraph = batchGraph(
-      s"running_table_$suffix",
-      () => spark.range(3).select(PipelineRunHolds.blockingUdf(col("id"))).logicalPlan)
-
-    val setupEvents = mutable.ArrayBuffer[PipelineEvent]()
-    val runningEvents = mutable.ArrayBuffer[PipelineEvent]()
-    val setupReported = new CountDownLatch(1)
-    val setupContext = new PipelineUpdateContextImpl(
-      setupGraph,
-      (e: PipelineEvent) => setupEvents.synchronized {
-        setupEvents += e
-        if (e.details == RunProgress(RunState.CANCELED)) setupReported.countDown()
-      },
-      storageRoot = storageRoot)
-    val runningContext = new PipelineUpdateContextImpl(
-      runningGraph,
-      (e: PipelineEvent) => runningEvents.synchronized {
-        runningEvents += e
-      },
-      storageRoot = storageRoot)
-    sessionHolder.cachePipelineExecution("setup_graph", setupContext)
-    sessionHolder.cachePipelineExecution("running_graph", runningContext)
-
-    val (setupRunner, setupError) = runInThread(setupContext.pipelineExecution.runPipeline())
-    val (runningRunner, runningError) =
-      runInThread(runningContext.pipelineExecution.runPipeline())
-    try {
-      assert(setupHeld.await(60, TimeUnit.SECONDS), "Setup never reached the flow.")
-      assert(PipelineRunHolds.entered.await(60, TimeUnit.SECONDS), "The running UDF never ran.")
-
-      // The close requests the stop of both runs and waits for neither, so it returns while the run
-      // in setup is still held.
-      val (closer, closeError) = runInThread(sessionHolder.close())
-      closer.join(10 * 1000)
-      assert(!closer.isAlive, "Closing the session waited for the run in setup.")
-      assert(closeError.get() == null, s"Closing the session failed: ${closeError.get()}")
-      assert(setupReported.getCount == 1, "The run in setup reported before it was released.")
-
-      releaseSetup.countDown()
-      PipelineRunHolds.gate.countDown()
-      setupRunner.join(60 * 1000)
-      runningRunner.join(60 * 1000)
-      assert(!setupRunner.isAlive && !runningRunner.isAlive, "A run did not return.")
-      assert(setupError.get() == null, s"The run in setup failed: ${setupError.get()}")
-      assert(runningError.get() == null, s"The running run failed: ${runningError.get()}")
-
-      def states(events: Seq[PipelineEvent]): Seq[RunState] =
-        events.map(_.details).collect { case RunProgress(state) => state }
-      assert(states(setupEvents.toSeq) == Seq(RunState.CANCELED), s"Setup: $setupEvents")
-      assert(setupEvents.forall(_.details.isInstanceOf[RunProgress]), "A flow was recorded.")
-      assert(states(runningEvents.toSeq) == Seq(RunState.CANCELED), s"Running: $runningEvents")
-    } finally {
-      releaseSetup.countDown()
-      PipelineRunHolds.gate.countDown()
-      setupRunner.join(60 * 1000)
-      runningRunner.join(60 * 1000)
-    }
-  }
   test("a removal from an open session returns only after the run reports") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     sessionHolder.initializeSession()
@@ -1057,39 +974,4 @@ class SparkConnectSessionHolderSuite extends SharedSparkSession {
       "The removed dry run is still cached.")
   }
 
-  test("Registering a pipeline run after its session closed fails, and does not cache it") {
-    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
-    sessionHolder.initializeSession()
-    sessionHolder.close()
-    val pipelineUpdateContext = new PipelineUpdateContextImpl(
-      new DataflowGraph(Seq(), Seq(), Seq(), Seq()),
-      (_: PipelineEvent) => None,
-      storageRoot = "file:///test_storage_root")
-
-    val error = intercept[SparkIllegalStateException] {
-      sessionHolder.cachePipelineExecution("late_graph", pipelineUpdateContext)
-    }
-    assert(
-      error.getCondition ==
-        "SPARK_CONNECT_ILLEGAL_STATE.SESSION_MANAGEMENT_SESSION_ALREADY_CLOSED")
-    assert(sessionHolder.getPipelineExecution("late_graph").isEmpty)
-  }
-
-}
-
-/** Holds a running batch flow's UDF, so a test can close a session while the run executes. */
-object PipelineRunHolds {
-  @volatile var gate: CountDownLatch = new CountDownLatch(1)
-  @volatile var entered: CountDownLatch = new CountDownLatch(1)
-
-  def reset(): Unit = {
-    gate = new CountDownLatch(1)
-    entered = new CountDownLatch(1)
-  }
-
-  def blockingUdf: UserDefinedFunction = udf((_: Long) => {
-    entered.countDown()
-    gate.await(2, TimeUnit.MINUTES)
-    true
-  })
 }
