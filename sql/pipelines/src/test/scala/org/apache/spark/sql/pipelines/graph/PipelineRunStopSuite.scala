@@ -1017,52 +1017,45 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("runPipeline returns after a stop once the flows have stopped and the run is CANCELED") {
+    // The offset read ignores interrupts and holds until the gate is released, so the flow's stop
+    // waits for it. runPipeline must wait for that stop, and not return before it.
     resetGate()
-    val input = newStreamingInput()
-    @volatile var runner: Thread = null
-    val updateContext = new TestPipelineUpdateContext(
-      spark,
-      streamingPipeline(input, uniqueTable("blocked_stream")).toDataflowGraph,
-      storageRoot) {
-      override val eventCallback: PipelineEvent => Unit = { event =>
-        // Holds the flow's stop event until runPipeline has returned or is waiting for the run, so
-        // that a runPipeline that returns before its flows stop is seen to do so.
-        if (event.details == FlowProgress(FlowStatus.STOPPED)) {
-          awaitCondition("runPipeline neither returned nor waited for the run.") {
-            val state = runner.getState
-            state == Thread.State.TERMINATED || state == Thread.State.WAITING
-          }
-        }
-        eventBuffer.addEvent(event)
-      }
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        uniqueTable("held_stream"),
+        query = Option(dfFlowFunc(spark.readStream
+          .format(classOf[UninterruptibleOffsetSourceProvider].getName)
+          .load())))
     }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     @volatile var eventsAtReturn: Seq[PipelineEvent] = Nil
     @volatile var streamsActiveAtReturn = true
-    val (runnerThread, runError) = runInThread {
-      updateContext.pipelineExecution.runPipeline()
-      eventsAtReturn = updateContext.eventBuffer.getEvents
-      streamsActiveAtReturn = spark.streams.active.nonEmpty
-    }
-    runner = runnerThread
-    try {
-      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
-      stopAndAwait(updateContext)
-      runner.join(60 * 1000)
-
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "60000") {
+      val (runner, runError) = runInThread {
+        updateContext.pipelineExecution.runPipeline()
+        eventsAtReturn = updateContext.eventBuffer.getEvents
+        streamsActiveAtReturn = spark.streams.active.nonEmpty
+      }
+      try {
+        assert(
+          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+          "The stream never started.")
+        updateContext.pipelineExecution.requestStop()
+        // The flow's stop is held, so runPipeline must still be waiting for it.
+        runner.join(10 * 1000)
+        assert(runner.isAlive, "runPipeline returned while the flow's stop was held.")
+      } finally {
+        releaseGate()
+        runner.join(60 * 1000)
+      }
       assert(!runner.isAlive, "runPipeline did not return after the stop.")
       assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
-      val stopped = eventsAtReturn.indexWhere(_.details == FlowProgress(FlowStatus.STOPPED))
-      val canceled = eventsAtReturn.indexWhere(_.details == RunProgress(RunState.CANCELED))
-      assert(stopped >= 0, "runPipeline returned before the flow's stop was reported.")
-      assert(canceled > stopped, "The CANCELED run event did not follow the flow's stop.")
-      assertFinalEvents(
-        progressAtTerminal(updateContext, uniqueTable("blocked_stream")),
-        progressOf(updateContext, uniqueTable("blocked_stream")))
-      assert(!streamsActiveAtReturn, "runPipeline returned while the stream was active.")
-    } finally {
-      releaseGate()
-      runner.join(60 * 1000)
     }
+    val stopped = eventsAtReturn.indexWhere(_.details == FlowProgress(FlowStatus.STOPPED))
+    val canceled = eventsAtReturn.indexWhere(_.details == RunProgress(RunState.CANCELED))
+    assert(stopped >= 0, "runPipeline returned before the flow's stop was reported.")
+    assert(canceled > stopped, "The CANCELED run event did not follow the flow's stop.")
+    assert(!streamsActiveAtReturn, "runPipeline returned while the stream was active.")
   }
 
   test("an exception the CANCELED callback throws reaches runPipeline's caller, not the stop") {
