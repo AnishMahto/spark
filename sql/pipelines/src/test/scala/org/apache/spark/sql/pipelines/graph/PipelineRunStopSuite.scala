@@ -67,6 +67,10 @@ object PipelineRunStopSuite {
 
   /** When set, every task of the test's stream fails, so its query fails. */
   @volatile var failTasks: Boolean = false
+  /** Counted down by each overlap test's job as it reaches the overlap gate. */
+  @volatile var overlapEntered: CountDownLatch = new CountDownLatch(2)
+  /** Holds the overlap test's jobs until the test releases them. */
+  @volatile var overlapGate: CountDownLatch = new CountDownLatch(1)
 
   /** When set, creating a checkpoint directory fails with an interrupt-type I/O error. */
   @volatile var failCheckpointMkdirsWithInterruptedIO: Boolean = false
@@ -115,6 +119,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   private def releaseGate(): Unit = PipelineRunStopSuite.gate.countDown()
+
+  /** Counts a job into the overlap test, then holds it until the test releases the overlap gate. */
+  private def overlapUdf = org.apache.spark.sql.functions.udf((_: Long) => {
+    PipelineRunStopSuite.overlapEntered.countDown()
+    PipelineRunStopSuite.overlapGate.await(2, TimeUnit.MINUTES)
+    true
+  })
 
   /**
    * Returns the query as a proxy that holds its `awaitTermination` until the gate is released, and
@@ -404,6 +415,62 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val second = flowThreads(SecondRunTableProvider.threads)
     assert(first.nonEmpty && second.nonEmpty, "A run's table load never ran on its flow pool.")
     assert(first.intersect(second).isEmpty, "Two runs shared a flow thread.")
+  }
+
+  test("cancelling one run's jobs by its tag leaves a concurrent run's held job running") {
+    PipelineRunStopSuite.overlapEntered = new CountDownLatch(2)
+    PipelineRunStopSuite.overlapGate = new CountDownLatch(1)
+    def heldRun(flowName: String): TestPipelineUpdateContext = TestPipelineUpdateContext(
+      spark,
+      new TestGraphRegistrationContext(spark) {
+        registerMaterializedView(
+          flowName,
+          query = dfFlowFunc(spark.range(1).toDF("value").select(overlapUdf(col("value")))))
+      }.toDataflowGraph,
+      storageRoot)
+    val heldA = uniqueTable("held_a")
+    val heldB = uniqueTable("held_b")
+    val runA = heldRun(heldA)
+    val runB = heldRun(heldB)
+    val graphA = new TriggeredGraphExecution(initializeGraph(runA), runA, onCompletion = _ => ())
+    val graphB = new TriggeredGraphExecution(initializeGraph(runB), runB, onCompletion = _ => ())
+    val tagA = uniqueTable("tag_a")
+    val tagB = uniqueTable("tag_b")
+    // A canceled flow would otherwise be retried, and the retry would replace the failed attempt.
+    withSQLConf(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
+      try {
+        // Each run's threads inherit the tag set on the thread that starts the run.
+        spark.addTag(tagA)
+        graphA.start()
+        spark.removeTag(tagA)
+        spark.addTag(tagB)
+        graphB.start()
+        spark.removeTag(tagB)
+        assert(
+          PipelineRunStopSuite.overlapEntered.await(60, TimeUnit.SECONDS),
+          "The jobs never began.")
+
+        // interruptTag reads the calling thread's tags, so the tag is set again for the cancel.
+        spark.addTag(tagA)
+        spark.interruptTag(tagA)
+        spark.removeTag(tagA)
+        graphA.awaitCompletion()
+        assert(
+          graphA.flowExecutions.get(fullyQualifiedIdentifier(heldA)).exists(_.exception.isDefined),
+          "Run A's cancel did not reach its job.")
+        assert(
+          !graphB.flowExecutions.get(fullyQualifiedIdentifier(heldB)).exists(_.isCompleted),
+          "Run B's held job ended when run A's jobs were canceled.")
+
+        PipelineRunStopSuite.overlapGate.countDown()
+        graphB.awaitCompletion()
+        assert(
+          progressOf(runB, heldB).contains(FlowStatus.COMPLETED),
+          s"Run B's flow events were ${progressOf(runB, heldB)}.")
+      } finally {
+        PipelineRunStopSuite.overlapGate.countDown()
+      }
+    }
   }
 
   test("a termination timeout too large for a finite duration still ends the run as CANCELED") {
