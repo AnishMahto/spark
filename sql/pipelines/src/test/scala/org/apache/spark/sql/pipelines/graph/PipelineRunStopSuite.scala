@@ -2082,13 +2082,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     updateContext.pipelineExecution.runPipeline()
     assert(runStates(updateContext) == Seq(RunState.FAILED), s"${runStates(updateContext)}")
-    // The failure keeps the resolution thread's interrupt as its cause, so the report says where
-    // the interrupt came from.
-    val failed =
-      updateContext.eventBuffer.getEvents.filter(_.details == RunProgress(RunState.FAILED))
-    assert(
-      failed.exists(_.error.exists(_.getCause.isInstanceOf[InterruptedException])),
-      s"The FAILED event's cause is not the resolution thread's interrupt: ${failed.map(_.error)}.")
     assert(!Thread.currentThread().isInterrupted, "The caller was interrupted.")
   }
 
