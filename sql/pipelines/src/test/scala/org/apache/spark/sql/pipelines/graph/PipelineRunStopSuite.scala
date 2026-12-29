@@ -69,6 +69,9 @@ object PipelineRunStopSuite {
   /** When set, the next checkpoint directory a run creates is held until its latch is released. */
   @volatile var holdCheckpointMkdirs: Option[(CountDownLatch, CountDownLatch)] = None
 
+  /** When set, the next batch write's commit is held on the write thread until released. */
+  @volatile var holdCommit: Option[(CountDownLatch, CountDownLatch)] = None
+
   /** When set, the next checkpoint directory's creation runs this step on the creating thread. */
   @volatile var checkpointMkdirsStep: Option[() => Unit] = None
 
@@ -826,6 +829,139 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         "The stream was not classified as ended once its teardown ended.")
     }
     assert(execution.exception.isDefined, "The stream's failure was not recorded.")
+  }
+
+  /** Asserts that the scheduler has recorded no final event for the flow yet. */
+  private def assertNoFinalEvent(
+      updateContext: TestPipelineUpdateContext,
+      name: String,
+      held: String): Unit = {
+    val statuses = progressOf(updateContext, name)
+    assert(
+      !statuses.exists(finalStatuses),
+      s"A final event was recorded while the $held was held: $statuses.")
+  }
+
+  /**
+   * The stop signal the scheduler waits on between its polls. Once `held` is set, it counts two
+   * waits. A poll body runs between two waits, so the second count means a full poll ran while
+   * the test's hold was still closed.
+   */
+  private class PollCountingStopSignal extends CountDownLatch(1) {
+    @volatile var held = false
+    val pollsWhileHeld = new CountDownLatch(2)
+    override def await(timeout: Long, unit: TimeUnit): Boolean = {
+      if (held) pollsWhileHeld.countDown()
+      super.await(timeout, unit)
+    }
+  }
+
+  test("a successful stream records COMPLETED only once its query's awaitTermination returns") {
+    val input = newStreamingInput()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(uniqueTable("completed_stream"), query = Option(dfFlowFunc(input.toDF())))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val name = uniqueTable("completed_stream")
+    val releaseAwait = new CountDownLatch(1)
+    val signal = new PollCountingStopSignal
+    @volatile var streamWrite: Option[StreamingTableWrite] = None
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason,
+      stopSignal = signal) {
+      override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
+        val execution = streamWriteOf(
+          updateContext,
+          flow.identifier.table,
+          Trigger.AvailableNow(),
+          query => queryWithFakes(query, awaitTerminationGate = Some(releaseAwait)))
+        updateContext.flowProgressEventLogger.recordStart(execution)
+        execution.executeAsync()
+        flowExecutions.put(flow.identifier, execution)
+        streamWrite = Some(execution)
+        execution
+      }
+    }
+    try {
+      graphExecution.start()
+      // The query has terminated, and its attempt is held in its awaitTermination.
+      awaitCondition("The query never terminated.")(
+        streamWrite.exists(write => !write.getStreamingQuery.isActive))
+      signal.held = true
+      assertNoFinalEvent(updateContext, name, "stream")
+      assert(
+        signal.pollsWhileHeld.await(60, TimeUnit.SECONDS),
+        "The scheduler never polled while the stream was held.")
+      assert(!streamWrite.get.isCompleted, "The stream's attempt ended while its awaitTermination.")
+      assert(
+        !progressOf(updateContext, name).exists(finalStatuses),
+        s"A final event was recorded while the stream was held: " +
+          s"${progressOf(updateContext, name)}.")
+      releaseAwait.countDown()
+      awaitReport(graphExecution.awaitCompletion())
+    } finally {
+      releaseAwait.countDown()
+      graphExecution.stop()
+    }
+    val statuses = progressOf(updateContext, name)
+    assert(statuses.count(_ == FlowStatus.COMPLETED) == 1, s"The stream's events were $statuses.")
+    assertTerminalEvents(
+      updateContext.eventBuffer.getEvents,
+      flowsNamed(name),
+      expectRunEvent = false)
+  }
+
+  test("a successful batch write records COMPLETED only once its commit has returned") {
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        uniqueTable("completed_mv"),
+        query = dfFlowFunc(spark.range(1).toDF()))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val name = uniqueTable("completed_mv")
+    val committing = new CountDownLatch(1)
+    val releaseCommit = new CountDownLatch(1)
+    val signal = new PollCountingStopSignal
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason,
+      stopSignal = signal)
+    withSQLConf(
+      SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key -> classOf[CommitRecordingProtocol].getName) {
+      PipelineRunStopSuite.holdCommit = Some((committing, releaseCommit))
+      try {
+        graphExecution.start()
+        assert(committing.await(60, TimeUnit.SECONDS), "The batch write never reached its commit.")
+        signal.held = true
+        assertNoFinalEvent(updateContext, name, "write")
+        assert(
+          signal.pollsWhileHeld.await(60, TimeUnit.SECONDS),
+          "The scheduler never polled while the write was held.")
+        assert(
+          !graphExecution.flowExecutions(fullyQualifiedIdentifier(name)).isCompleted,
+          "The write's attempt ended while its commit was held.")
+        assert(
+          !progressOf(updateContext, name).exists(finalStatuses),
+          s"A final event was recorded while the write was held: " +
+            s"${progressOf(updateContext, name)}.")
+        releaseCommit.countDown()
+        awaitReport(graphExecution.awaitCompletion())
+      } finally {
+        releaseCommit.countDown()
+        PipelineRunStopSuite.holdCommit = None
+      }
+    }
+    val statuses = progressOf(updateContext, name)
+    assert(statuses.count(_ == FlowStatus.COMPLETED) == 1, s"The write's events were $statuses.")
+    assertTerminalEvents(
+      updateContext.eventBuffer.getEvents,
+      flowsNamed(name),
+      expectRunEvent = false)
   }
 
   test("a stop records no event for a flow that is waiting to be retried") {
@@ -2727,6 +2863,11 @@ class CommitRecordingProtocol(jobId: String, path: String, dynamicPartitionOverw
     extends SQLHadoopMapReduceCommitProtocol(jobId, path, dynamicPartitionOverwrite) {
   override def commitJob(jobContext: JobContext, taskCommits: Seq[TaskCommitMessage]): Unit = {
     CommitRecordingProtocol.commits.incrementAndGet()
+    PipelineRunStopSuite.holdCommit.foreach { case (entered, release) =>
+      PipelineRunStopSuite.holdCommit = None
+      entered.countDown()
+      ExecutionTest.awaitRelease(release, "The commit hold")
+    }
     try super.commitJob(jobContext, taskCommits)
     finally CommitRecordingProtocol.jobsEnded.incrementAndGet()
   }
