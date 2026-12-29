@@ -26,17 +26,27 @@ import org.apache.spark.sql.test.SharedSparkSession
 
 class PipelineExecutionSuite extends ExecutionTest with SharedSparkSession {
 
-  test("a pipeline execution runs at most once") {
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView("single_run_mv", query = dfFlowFunc(spark.range(1).toDF()))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    updateContext.pipelineExecution.runPipeline()
-
-    val error = intercept[IllegalStateException] {
+  test("every entry point of a used pipeline execution throws and records no run event") {
+    val entries: Seq[(String, PipelineExecution => Unit)] = Seq(
+      "startPipeline" -> (_.startPipeline()),
+      "runPipeline" -> (_.runPipeline()),
+      "dryRunPipeline" -> (_.dryRunPipeline()))
+    entries.foreach { case (entry, call) =>
+      val pipelineDef = new TestGraphRegistrationContext(spark) {
+        registerMaterializedView("used_mv", query = dfFlowFunc(spark.range(1).toDF()))
+      }
+      val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
       updateContext.pipelineExecution.runPipeline()
+
+      val runsBefore = runStates(updateContext)
+      val error = intercept[IllegalStateException] {
+        call(updateContext.pipelineExecution)
+      }
+      assert(
+        error.getMessage == "A pipeline execution runs at most once.",
+        s"$entry threw: ${error.getMessage}")
+      assert(runStates(updateContext) == runsBefore, s"$entry recorded a run event.")
     }
-    assert(error.getMessage == "A pipeline execution runs at most once.", error.getMessage)
   }
 
   test("a dry run whose resolution fails after a stop reports CANCELED and does not throw") {
