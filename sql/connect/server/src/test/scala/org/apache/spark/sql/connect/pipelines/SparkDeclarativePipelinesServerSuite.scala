@@ -900,14 +900,15 @@ class SparkDeclarativePipelinesServerSuite
           s"Streams are active after the run reported: ${session.streams.active.toSeq}")
         requestThread.join(60 * 1000)
         assert(!requestThread.isAlive, "The request did not end after the session closed.")
-        // The close may end the request with a disconnect or cancellation status, and nothing else.
+        // The close and the run's cancel race to end the request. A close that detaches the stream
+        // ends it with INVALID_CURSOR.DISCONNECTED, and a cancel that reaches the client first ends
+        // it with OPERATION_CANCELED. Both outcomes are expected, and nothing else is accepted.
         requestError.get() match {
-          case null =>
-          case e: StatusRuntimeException =>
-            assert(
-              Set(Status.Code.CANCELLED, Status.Code.UNAVAILABLE).contains(e.getStatus.getCode),
-              s"The close ended the request with $e.")
-          case other => fail(s"The request failed with $other.")
+          case e: StatusRuntimeException
+              if e.getMessage.contains("INVALID_CURSOR.DISCONNECTED") ||
+                e.getMessage.contains("OPERATION_CANCELED") =>
+          case other =>
+            fail(s"The request ended with $other, which is neither a disconnect nor a cancel.")
         }
       } finally {
         requestThread.join(60 * 1000)
