@@ -299,8 +299,8 @@ class TriggeredGraphExecution(
         if (stopRequested) concurrencyLimit.release() else startFlow(flow)
       }
 
-      // Wait for the configured polling interval to avoid busy-waiting and holding one CPU core.
-      // A negative wait returns at once, which would spin the loop, so the run fails instead.
+      // Wait for the configured polling interval, or until a stop is requested. A negative
+      // interval fails the run instead of being treated as no wait.
       val pollingInterval = env.spark.sessionState.conf.streamStatePollingInterval
       require(
         pollingInterval >= 0,
