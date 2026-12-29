@@ -393,17 +393,22 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     // The UDF gives up on its own only after two minutes, far past this timeout, so only the
     // stop's cancel can end the job in time.
+    val jobsBeforeRun = spark.sparkContext.statusTracker.getActiveJobIds().toSet
     withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "10000") {
       try {
         updateContext.pipelineExecution.startPipeline()
         assert(
           PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
           "The batch job never started.")
+        // Jobs that were already active belong to other work, so only the jobs this run
+        // started are checked.
+        val runJobs = spark.sparkContext.statusTracker.getActiveJobIds().toSet -- jobsBeforeRun
+        assert(runJobs.nonEmpty, "The run started no job.")
 
         stopAndAwait(updateContext)
 
-        awaitCondition("The batch job is still running after the stop.")(
-          spark.sparkContext.statusTracker.getActiveJobIds().isEmpty
+        awaitCondition("The run's batch job is still running after the stop.")(
+          runJobs.forall(!spark.sparkContext.statusTracker.getActiveJobIds().contains(_))
         )
       } finally {
         releaseGate()
