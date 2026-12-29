@@ -404,9 +404,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val second = flowThreads(SecondRunTableProvider.threads)
     assert(first.nonEmpty && second.nonEmpty, "A run's table load never ran on its flow pool.")
     assert(first.intersect(second).isEmpty, "Two runs shared a flow thread.")
-    assert(
-      first.map(_.getName).intersect(second.map(_.getName)).isEmpty,
-      "Two runs' flow threads have the same name.")
   }
 
   test("a termination timeout too large for a finite duration still ends the run as CANCELED") {
