@@ -21,7 +21,7 @@ import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, 
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.Duration
@@ -285,23 +285,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   private def awaitFlowEnd(graphExecution: TriggeredGraphExecution, name: String): Unit = {
     awaitCondition(s"The flow $name did not end.")(
       graphExecution.flowExecutions.get(fullyQualifiedIdentifier(name)).exists(_.isCompleted))
-  }
-
-  /**
-   * Waits for a run's report, and fails the test if the report does not come within a minute. A
-   * report that never comes would otherwise hang the suite.
-   */
-  private def awaitReport(wait: => Unit): Unit = {
-    val failure = new AtomicReference[Throwable]()
-    val waiter = new Thread(() => {
-      try wait
-      catch { case e: Throwable => failure.set(e) }
-    }, "await-report")
-    waiter.setDaemon(true)
-    waiter.start()
-    waiter.join(TimeUnit.MINUTES.toMillis(1))
-    assert(!waiter.isAlive, "The run did not report within a minute.")
-    Option(failure.get()).foreach(throw _)
   }
 
   /**

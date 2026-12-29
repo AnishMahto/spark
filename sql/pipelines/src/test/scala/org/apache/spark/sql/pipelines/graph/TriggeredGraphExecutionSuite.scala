@@ -1166,7 +1166,7 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
         }
       }
       execution.start()
-      execution.awaitCompletion()
+      awaitReport(execution.awaitCompletion())
     }
     assert(
       plannedNames.size == 1,

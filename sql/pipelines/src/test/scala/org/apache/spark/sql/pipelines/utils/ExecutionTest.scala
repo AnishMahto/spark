@@ -17,6 +17,7 @@
 
 package org.apache.spark.sql.pipelines.utils
 
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 import org.scalatest.Assertions.fail
@@ -47,6 +48,23 @@ trait ExecutionTest
     with EventVerificationTestHelpers
 
 trait TestPipelineUpdateContextMixin {
+
+  /**
+   * Waits for a run's report, and fails the test if the report does not come within a minute. A
+   * report that never comes would otherwise hang the suite.
+   */
+  protected def awaitReport(wait: => Unit): Unit = {
+    val failure = new AtomicReference[Throwable]()
+    val waiter = new Thread(() => {
+      try wait
+      catch { case e: Throwable => failure.set(e) }
+    }, "await-report")
+    waiter.setDaemon(true)
+    waiter.start()
+    waiter.join(TimeUnit.MINUTES.toMillis(1))
+    if (waiter.isAlive) fail("The run did not report within a minute.")
+    Option(failure.get()).foreach(throw _)
+  }
 
   /**
    * A test implementation of the PipelineUpdateContext trait.
