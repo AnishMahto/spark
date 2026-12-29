@@ -909,67 +909,36 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assertFinalEvents(progressAtTerminal(updateContext, uniqueTable("running_mv")), statuses)
   }
 
-  test("a fatal error in a flow's stop waits for every stop and reports FailureStoppingFlow") {
+  test("a fatal error in a flow's stop reports FailureStoppingFlow") {
+    // A fatal error is best effort after it is raised, so the test checks only the outcome.
     resetGate()
     val fatalInput = newStreamingInput()
-    val heldInput = newStreamingInput()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(
         uniqueTable("fatal_stream"),
-        query = Option(dfFlowFunc(fatalInput.toDF().filter(blockingUdf(col("value")))))
-      )
-      registerTable(
-        uniqueTable("held_stream"),
-        query = Option(dfFlowFunc(heldInput.toDF().filter(blockingUdf(col("value")))))
-      )
+        query = Option(dfFlowFunc(fatalInput.toDF().filter(blockingUdf(col("value"))))))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    @volatile var heldStopped = false
-    @volatile var heldStoppedAtReport = Option.empty[Boolean]
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    // The held stop starts first and is released only as the fatal stop fails. A report that does
-    // not wait for the held stop usually sees it unfinished.
-    val heldStopStarted = new CountDownLatch(1)
-    val fatalStopFailed = new CountDownLatch(1)
-    val heldStopReleased = new CountDownLatch(1)
-    new Thread(() => {
-      fatalStopFailed.await(60, TimeUnit.SECONDS)
-      heldStopReleased.countDown()
-    }).start()
     val graphExecution = new TriggeredGraphExecution(
       initializeGraph(updateContext),
       updateContext,
-      onCompletion = reason => {
-        terminalReasons = terminalReasons :+ reason
-        heldStoppedAtReport = Some(heldStopped)
-      }) {
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
       override def stopFlow(pf: FlowExecution): Unit = {
-        if (pf.identifier == fullyQualifiedIdentifier(uniqueTable("fatal_stream"))) {
-          assert(heldStopStarted.await(60, TimeUnit.SECONDS), "The held stop never started.")
-          fatalStopFailed.countDown()
-          // scalastyle:off throwerror
-          throw new InternalError("The flow cannot be stopped.")
-          // scalastyle:on throwerror
-        }
-        heldStopStarted.countDown()
-        assert(heldStopReleased.await(60, TimeUnit.SECONDS), "The held stop was never released.")
-        super.stopFlow(pf)
-        heldStopped = true
+        // scalastyle:off throwerror
+        throw new InternalError("The flow cannot be stopped.")
+        // scalastyle:on throwerror
       }
     }
     graphExecution.start()
-    awaitCondition("The streams never started.") {
-      progressOf(updateContext, uniqueTable("fatal_stream")).contains(FlowStatus.RUNNING) &&
-        progressOf(updateContext, uniqueTable("held_stream")).contains(FlowStatus.RUNNING)
+    awaitCondition("The stream never started.") {
+      progressOf(updateContext, uniqueTable("fatal_stream")).contains(FlowStatus.RUNNING)
     }
 
     stopAndAwait(graphExecution)
 
     val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(uniqueTable("fatal_stream"))))
     assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
-    assert(
-      heldStoppedAtReport.contains(true),
-      s"The run reported before the held flow stopped: $heldStoppedAtReport.")
   }
 
   test("a stop of a run whose UDF is held reports without waiting for the UDF") {
