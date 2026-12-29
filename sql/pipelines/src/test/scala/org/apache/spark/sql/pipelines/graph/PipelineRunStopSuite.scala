@@ -32,6 +32,7 @@ import com.google.common.util.concurrent.Uninterruptibles
 import org.apache.hadoop.fs.RawLocalFileSystem
 import org.scalatest.time.{Seconds, Span}
 
+import org.apache.spark.internal.config
 import org.apache.spark.sql.{DataFrame, SQLContext}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability, TableProvider}
@@ -401,6 +402,41 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       spark.streams.active.isEmpty,
       s"Streams are still active after the stop: ${spark.streams.active.map(_.name).toSeq}"
     )
+  }
+
+  test("a stream whose flow restores its SQL conf overrides is stopped and reports CANCELED") {
+    resetGate()
+    val input = newStreamingInput()
+    // The flow sets a core conf before the reject flag, so the core conf's restore runs under
+    // the flag and must not stop the restores of the other keys.
+    val rejectFlag = SQLConf.SET_COMMAND_REJECTS_SPARK_CORE_CONFS.key
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        "blocked_stream",
+        query = Option(dfFlowFunc(input.toDF().filter(blockingUdf(col("value"))))),
+        sqlConf = Map(config.CPUS_PER_TASK.key -> "2", rejectFlag -> "true"))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    withSQLConf(rejectFlag -> "false") {
+      try {
+        updateContext.pipelineExecution.startPipeline()
+        assert(
+          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+          "The stream never started.")
+        assert(spark.streams.active.nonEmpty, "The stream is not active before the stop.")
+
+        stopAndAwait(updateContext)
+
+        assert(
+          spark.streams.active.isEmpty,
+          s"Streams are still active after the stop: ${spark.streams.active.map(_.name).toSeq}")
+        assert(
+          runStates(updateContext).count(_ == RunState.CANCELED) == 1,
+          s"The run reported ${runStates(updateContext)} instead of one cancellation.")
+      } finally {
+        releaseGate()
+      }
+    }
   }
 
   test("stopping a run cancels its running batch job") {
