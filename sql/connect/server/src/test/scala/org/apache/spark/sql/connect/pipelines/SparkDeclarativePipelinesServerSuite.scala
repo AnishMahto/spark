@@ -817,6 +817,18 @@ class SparkDeclarativePipelinesServerSuite
   }
 
   test("closing a session returns while its run is held, and the run's operation is canceled") {
+    closeWhileRunIsHeld(streaming = true)
+  }
+
+  test("closing a session returns while its batch run is held, and the run's job is canceled") {
+    closeWhileRunIsHeld(streaming = false)
+  }
+
+  /**
+   * Closes the session while a run is held in a stream, or in a batch write. The close must
+   * return, the operation must be canceled, and a held batch write's job must end with the run.
+   */
+  private def closeWhileRunIsHeld(streaming: Boolean): Unit = {
     // The tables live in the shared warehouse, which outlives a run that was killed before
     // its test dropped them. Each run names its tables uniquely, so a leftover table
     // cannot fail a later run.
@@ -831,16 +843,25 @@ class SparkDeclarativePipelinesServerSuite
           name = tableA,
           outputType = proto.OutputType.MATERIALIZED_VIEW,
           sql = Some("SELECT * FROM RANGE(1)"))
-        // The stream's only row waits at the gate, so the run is still executing when the session
+        // The held row waits at the gate, so the run is still executing when the session
         // closes.
         createTable(
           name = tableB,
-          outputType = proto.OutputType.TABLE,
-          sql = Some(s"SELECT id, $heldRow(id) AS held FROM STREAM $tableA"))
+          outputType =
+            if (streaming) proto.OutputType.TABLE else proto.OutputType.MATERIALIZED_VIEW,
+          sql = Some(
+            if (streaming) s"SELECT id, $heldRow(id) AS held FROM STREAM $tableA"
+            else s"SELECT id, $heldRow(id) AS held FROM $tableA"))
       }
       registerPipelineOutputs(pipeline)
       val session = getDefaultSessionHolder.session
       val operationId = UUID.randomUUID().toString
+      // A batch write's job is the run's work, so the jobs that were already active are excluded.
+      val jobsBeforeRun = session.sparkContext.statusTracker.getActiveJobIds().toSet
+      val timeoutKey = SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key
+      // A stop that the close waits for is bounded, so a batch job left running fails the test
+      // instead of the close's own wait.
+      if (!streaming) session.conf.set(timeoutKey, "10000")
       val startRunRequest = buildExecutePlanRequest(
         buildStartRunPlan(
           proto.PipelineCommand.StartRun
@@ -869,6 +890,14 @@ class SparkDeclarativePipelinesServerSuite
         val operation = SparkConnectService.executionManager
           .getExecuteHolder(ExecuteKey(defaultUserId, defaultSessionId, operationId))
           .getOrElse(fail("The StartRun operation is not registered."))
+        // The job list fills from the listener bus, so the held job is awaited, not read once.
+        var heldJobs = Set.empty[Int]
+        if (!streaming) {
+          eventuallyWithTimeout {
+            heldJobs = session.sparkContext.statusTracker.getActiveJobIds().toSet -- jobsBeforeRun
+            assert(heldJobs.nonEmpty, "The held batch write started no job.")
+          }
+        }
 
         // The close runs on its own thread, so a close that waited for the held row fails here
         // instead of hanging the test. Only the release in the finally block ends the row.
@@ -892,6 +921,13 @@ class SparkDeclarativePipelinesServerSuite
             operation.eventsManager.status == ExecuteStatus.Closed,
             s"The operation is ${operation.eventsManager.status}.")
         }
+        if (!streaming) {
+          eventuallyWithTimeout {
+            assert(
+              heldJobs.forall(!session.sparkContext.statusTracker.getActiveJobIds().contains(_)),
+              "The held batch write's job is still running after the run reported.")
+          }
+        }
         assert(
           operation.eventsManager.terminationReason.contains(TerminationReason.Canceled),
           s"The operation ended as ${operation.eventsManager.terminationReason}.")
@@ -914,6 +950,7 @@ class SparkDeclarativePipelinesServerSuite
       } finally {
         SparkDeclarativePipelinesServerTest.heldGate.countDown()
         requestThread.join(60 * 1000)
+        session.conf.unset(timeoutKey)
       }
     }
   }
