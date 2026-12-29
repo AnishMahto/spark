@@ -465,8 +465,9 @@ class TriggeredGraphExecution(
    */
   private def stopInternal(reason: RunTerminationReason): Unit = {
     super.stop()
-    // Each flow still running is stopped first, and is recorded as STOPPED whatever its write does
-    // after the stop. A flow whose execution has ended records its own result after the stops.
+    // Each flow still running is stopped first. One whose stop succeeds is recorded as STOPPED,
+    // whatever its write does after the stop. A flow whose execution has ended records its own
+    // result after the stops.
     val (ended, running) =
       flowsWithState(StreamState.RUNNING).partition(flowExecutions(_).isCompleted)
     // One thread per running flow, so that every running flow's stop starts at once. Recording a
