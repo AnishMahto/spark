@@ -822,6 +822,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
     assert(progressOf(updateContext, uniqueTable("failed_a")).contains(FlowStatus.FAILED))
     assert(progressOf(updateContext, uniqueTable("failed_b")).contains(FlowStatus.FAILED))
+    val dependentSkips = progressOf(updateContext, uniqueTable("dependent_mv"))
+      .count(_ == FlowStatus.SKIPPED)
+    assert(dependentSkips == 1, s"The dependent was skipped $dependentSkips times.")
     val flowNames =
       Seq(uniqueTable("failed_a"), uniqueTable("failed_b"), uniqueTable("dependent_mv"))
     for (name <- flowNames) {
