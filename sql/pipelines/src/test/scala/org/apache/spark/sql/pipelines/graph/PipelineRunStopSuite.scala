@@ -428,7 +428,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
             Seq(FlowStatus.RUNNING, FlowStatus.STOPPED),
           s"The flow's events were $statuses.")
         assertFinalEvents(progressAtTerminal(updateContext, uniqueTable("blocked_mv")), statuses)
-        assertTerminalEvents(updateContext.eventBuffer.getEvents)
+        assertRunReportedAfterFinals(updateContext)
         // The write is still held, so only the stop's cancel can have ended the job by now.
         awaitCondition("The run's batch job is still running after the stop.")(
           runJobs.forall(!spark.sparkContext.statusTracker.getActiveJobIds().contains(_))
@@ -563,7 +563,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         assertFinalEvents(
           progressAtTerminal(updateContext, uniqueTable("blocked_stream")),
           progressOf(updateContext, uniqueTable("blocked_stream")))
-        assertTerminalEvents(updateContext.eventBuffer.getEvents)
+        assertRunReportedAfterFinals(updateContext)
         assert(
           spark.streams.active.isEmpty,
           s"Streams are still active: ${spark.streams.active.toSeq}")
@@ -630,7 +630,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(!statuses.contains(FlowStatus.COMPLETED), s"The flow reported COMPLETED: $statuses.")
       // The stream's termination must add no event after the run reported.
       assertFinalEvents(atReport, progressOf(updateContext, uniqueTable("stopped_stream")))
-      assertTerminalEvents(updateContext.eventBuffer.getEvents)
+      assertRunReportedAfterFinals(updateContext)
     } finally {
       spark.streams.removeListener(listener)
     }
@@ -905,7 +905,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       Seq(uniqueTable("failed_a"), uniqueTable("failed_b"), uniqueTable("dependent_mv"))
     for (name <- flowNames) {
       assertFinalEvents(progressAtTerminal(updateContext, name), progressOf(updateContext, name))
-      assertTerminalEvents(updateContext.eventBuffer.getEvents)
+      assertRunReportedAfterFinals(updateContext)
     }
   }
 
@@ -1220,7 +1220,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assertFinalEvents(
         statusesAtCanceled,
         progressOf(updateContext, uniqueTable("blocked_stream")))
-      assertTerminalEvents(updateContext.eventBuffer.getEvents)
+      assertRunReportedAfterFinals(updateContext)
       assert(!streamsActiveAtReturn, "runPipeline returned while the stream was active.")
       assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
     } finally {
@@ -2255,6 +2255,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       statusesAfter == statusesAtReport,
       s"A flow event arrived after the run reported: $statusesAfter.")
   }
+
+  /** The run-level check of the shared helper, for a run that reports through its pipeline. */
+  private def assertRunReportedAfterFinals(updateContext: TestPipelineUpdateContext): Unit =
+    assertTerminalEvents(updateContext.eventBuffer.getEvents)
 
   /** The messages of a flow's SKIPPED events, in order. */
   private def skipMessages(
