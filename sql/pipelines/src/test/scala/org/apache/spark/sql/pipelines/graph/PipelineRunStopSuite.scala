@@ -423,17 +423,21 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
           "The batch job never started.")
         // Jobs that were already active belong to other work, so only the jobs this run
-        // started are checked.
-        val runJobs = spark.sparkContext.statusTracker.getActiveJobIds().toSet -- jobsBeforeRun
-        assert(runJobs.nonEmpty, "The run started no job.")
+        // started are checked. The tracker learns of a job from listener events, which arrive
+        // asynchronously, so the job is awaited rather than read once.
+        var runJobs = Set.empty[Int]
+        awaitCondition("The run started no job.") {
+          runJobs = spark.sparkContext.statusTracker.getActiveJobIds().toSet -- jobsBeforeRun
+          runJobs.nonEmpty
+        }
 
         stopAndAwait(updateContext)
         val commitsAtReport = CommitRecordingProtocol.commits.get()
-        releaseHeldWriteAndCheckCommits(commitsAtReport)
-
+        // The write is still held, so only the stop's cancel can have ended the job by now.
         awaitCondition("The run's batch job is still running after the stop.")(
           runJobs.forall(!spark.sparkContext.statusTracker.getActiveJobIds().contains(_))
         )
+        releaseHeldWriteAndCheckCommits(commitsAtReport)
       } finally {
         releaseGate()
       }
