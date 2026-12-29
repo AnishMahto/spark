@@ -400,7 +400,7 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       log"Closing session with userId: ${MDC(LogKeys.USER_ID, userId)} and " +
         log"sessionId: ${MDC(LogKeys.SESSION_ID, sessionId)}")
     // Set under the cache's monitor, so that a registration either lands in the cache before the
-    // snapshot of the close, or fails.
+    // close begins, or fails.
     pipelineExecutions.synchronized {
       closedTimeMs = Some(System.currentTimeMillis())
     }
@@ -410,10 +410,6 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
       // not fully initialized and can't be closed.
       return
     }
-
-    // Each cached run is asked to stop and is removed from the cache, without a wait: a run reports
-    // once its flows have stopped, and the cleanup below does not wait for any run.
-    requestStopOfCachedPipelineExecutions()
 
     // Note on the below notes about concurrency:
     // While closing the session can potentially race with operations started on the session, the
@@ -563,8 +559,8 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
   private[connect] def cachePipelineExecution(
       graphId: String,
       pipelineUpdateContext: PipelineUpdateContext): Unit = pipelineExecutions.synchronized {
-    // Under the monitor, a run either registers before the close takes the cache, and is stopped by
-    // it, or fails here, since the close has already begun.
+    // Under the monitor, a run either registers before the close begins, and is interrupted with
+    // its operation, or fails here, since the close has already begun.
     if (closedTimeMs.isDefined) {
       throw IllegalStateErrors.sessionAlreadyClosed(key.toString)
     }
@@ -577,23 +573,6 @@ case class SessionHolder(userId: String, sessionId: String, session: SparkSessio
 
         pipelineUpdateContext
       })
-  }
-
-  /**
-   * Requests the stop of every cached pipeline execution, and removes each from the cache. Nothing
-   * waits here: each run's caller waits for its terminal report, and a run reports once its flows
-   * have stopped.
-   * The snapshot and the closed check in cachePipelineExecution share one monitor, so a run either
-   * registers before the snapshot and is stopped, or fails because the close has begun.
-   */
-  private def requestStopOfCachedPipelineExecutions(): Unit = {
-    val runs = pipelineExecutions.synchronized {
-      pipelineExecutions.asScala.toList
-    }
-    runs.foreach { case (graphId, context) =>
-      context.pipelineExecution.requestStop()
-      pipelineExecutions.remove(graphId, context)
-    }
   }
 
   /**
