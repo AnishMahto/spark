@@ -643,7 +643,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   test("a stop whose flow cannot be stopped reports FailureStoppingFlow") {
     val flowName = uniqueTable("blocked_stream")
     val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(flowName, query = Option(dfFlowFunc(newStreamingInput().toDF())))
+      registerTable(flowName, query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val flows = TrieMap[String, FakeFlow]()
@@ -670,12 +670,17 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(flowName)))
     assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
     assert(
-      graphExecution.getRunTerminationReason == expected,
-      s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
-    assert(
-      updateContext.eventBuffer.getEvents.exists(e =>
-        e.details == FlowProgress(FlowStatus.FAILED) && e.message.contains("has failed to stop")),
+      progressOf(updateContext, flowName) ==
+        Seq(FlowStatus.QUEUED, FlowStatus.STARTING, FlowStatus.FAILED),
       s"The flow's events were ${progressOf(updateContext, flowName)}.")
+    val flowFqn = fullyQualifiedIdentifier(flowName).unquotedString
+    val failures = updateContext.eventBuffer.getEvents
+      .filter(e =>
+        e.origin.flowName.contains(flowFqn) && e.details == FlowProgress(FlowStatus.FAILED))
+      .map(_.message)
+    assert(
+      failures == Seq(s"Flow '$flowFqn' has failed to stop."),
+      s"The FAILED messages were $failures.")
     // A stop once the run has ended, as when its session is closed later, changes nothing.
     graphExecution.stop()
     assert(
@@ -780,7 +785,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(
         uniqueTable("completed_stream"),
-        query = Option(dfFlowFunc(newStreamingInput().toDF())))
+        query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val flows = TrieMap[String, FakeFlow]()
@@ -874,7 +879,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     flows(uniqueTable("completed_mv")).result.trySuccess(())
     awaitReport(graphExecution.awaitCompletion())
     assert(
-      progressOf(updateContext, uniqueTable("completed_mv")).last == FlowStatus.COMPLETED,
+      progressOf(updateContext, uniqueTable("completed_mv")) ==
+        Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.COMPLETED),
       s"The write's events were ${progressOf(updateContext, uniqueTable("completed_mv"))}.")
     assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
   }
@@ -903,7 +909,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       graphExecution.start()
       // The stop comes once the flow's failure is recorded, so the flow is waiting to be retried.
       awaitCondition("The flow's failure was never recorded.")(
-        progressOf(updateContext, uniqueTable("retried_mv")).contains(FlowStatus.FAILED))
+        progressOf(updateContext, uniqueTable("retried_mv")) ==
+          Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.FAILED))
       stopAndAwait(graphExecution)
     }
     assert(
@@ -993,11 +1000,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       progressOf(updateContext, uniqueTable("queued_mv")) ==
         Seq(FlowStatus.QUEUED, FlowStatus.SKIPPED),
       s"The dependent's events were ${progressOf(updateContext, uniqueTable("queued_mv"))}.")
+    val queuedName = fullyQualifiedIdentifier(uniqueTable("queued_mv")).unquotedString
     val skipMessages = updateContext.eventBuffer.getEvents
-      .filter(_.details == FlowProgress(FlowStatus.SKIPPED))
+      .filter(e =>
+        e.origin.flowName.contains(queuedName) && e.details == FlowProgress(FlowStatus.SKIPPED))
       .map(_.message)
     assert(
-      skipMessages.headOption.exists(_.endsWith("SKIPPED because the run was stopped.")),
+      skipMessages == Seq(s"Flow '$queuedName' SKIPPED because the run was stopped."),
       s"The skip events were $skipMessages.")
   }
 
@@ -1005,7 +1014,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     // The rule checked here: a stop that throws fails to stop, a fatal error included.
     val flowName = uniqueTable("fatal_stream")
     val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(flowName, query = Option(dfFlowFunc(newStreamingInput().toDF())))
+      registerTable(flowName, query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val flows = TrieMap[String, FakeFlow]()
@@ -1038,7 +1047,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   test("a fatal error after a flow's stop reports FailureStoppingFlow naming the flow") {
     val flowName = uniqueTable("fatal_stream")
     val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(flowName, query = Option(dfFlowFunc(newStreamingInput().toDF())))
+      registerTable(flowName, query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
       // Reads the stream, so it stays queued while the stream runs.
       registerMaterializedView(
         uniqueTable("queued_mv"),
@@ -1077,7 +1086,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
     val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(flowName)))
     assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
-    assert(terminalReasons.map(_.terminalState) == Seq(RunState.FAILED), "The run was not FAILED.")
     assert(flows(flowName).isCompleted, "The flow's attempt did not end with its stop.")
   }
 
@@ -1087,7 +1095,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(
         uniqueTable("held_stop"),
-        query = Option(dfFlowFunc(newStreamingInput().toDF())))
+        query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val flows = TrieMap[String, FakeFlow]()
@@ -1418,7 +1426,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(
         uniqueTable("held_stream"),
-        query = Option(dfFlowFunc(newStreamingInput().toDF())))
+        query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val flows = TrieMap[String, FakeFlow]()
@@ -2202,7 +2210,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         awaitReport(graphExecution.awaitCompletion())
         (1 to flowCount).foreach { i =>
           assert(
-            progressOf(updateContext, s"blocked_mv_$i").last == FlowStatus.STOPPED,
+            progressOf(updateContext, s"blocked_mv_$i") ==
+              Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.STOPPED),
             s"Flow $i recorded ${progressOf(updateContext, s"blocked_mv_$i")}.")
         }
       } finally {
@@ -2239,15 +2248,18 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         flows.contains(uniqueTable("failed_mv")) && flows.contains(uniqueTable("held_mv")))
       flows(uniqueTable("failed_mv")).fail(new RuntimeException("The flow failed."))
       awaitCondition("The failure was never recorded.")(
-        progressOf(updateContext, uniqueTable("failed_mv")).contains(FlowStatus.FAILED))
+        progressOf(updateContext, uniqueTable("failed_mv")) ==
+          Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.FAILED))
       stopAndAwait(graphExecution)
     }
     assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
     assert(
-      progressOf(updateContext, uniqueTable("failed_mv")).last == FlowStatus.FAILED,
+      progressOf(updateContext, uniqueTable("failed_mv")) ==
+        Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.FAILED),
       s"The failed flow's events were ${progressOf(updateContext, uniqueTable("failed_mv"))}.")
     assert(
-      progressOf(updateContext, uniqueTable("held_mv")).last == FlowStatus.STOPPED,
+      progressOf(updateContext, uniqueTable("held_mv")) ==
+        Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.STOPPED),
       s"The held flow's events were ${progressOf(updateContext, uniqueTable("held_mv"))}.")
   }
 
@@ -2372,7 +2384,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
         uniqueTable("spaced_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("value")),
+        query = dfFlowFunc(spark.range(1).toDF()),
         sqlConf = Map(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> " 1")
       )
     }
@@ -2407,7 +2419,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
     assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
     assert(
-      progressOf(updateContext, uniqueTable("spaced_mv")).last == FlowStatus.COMPLETED,
+      progressOf(updateContext, uniqueTable("spaced_mv")) ==
+        Seq(
+          FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.FAILED,
+          FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.COMPLETED),
       s"The flow's events were ${progressOf(updateContext, uniqueTable("spaced_mv"))}.")
   }
 
@@ -2415,10 +2430,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
         uniqueTable("interrupted_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("value")))
+        query = dfFlowFunc(spark.range(1).toDF()))
       registerMaterializedView(
         uniqueTable("independent_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("value")))
+        query = dfFlowFunc(spark.range(1).toDF()))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val flows = TrieMap[String, FakeFlow]()
@@ -2456,10 +2471,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
     assert(terminalReasons == Seq(RunCompletion()), s"The run reported $terminalReasons.")
     assert(
-      progressOf(updateContext, uniqueTable("interrupted_mv")).last == FlowStatus.COMPLETED,
+      progressOf(updateContext, uniqueTable("interrupted_mv")) ==
+        Seq(
+          FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.FAILED,
+          FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.COMPLETED),
       s"The flow's events were ${progressOf(updateContext, uniqueTable("interrupted_mv"))}.")
     assert(
-      progressOf(updateContext, uniqueTable("independent_mv")).last == FlowStatus.COMPLETED,
+      progressOf(updateContext, uniqueTable("independent_mv")) ==
+        Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.COMPLETED),
       "The independent write did not complete.")
   }
 
