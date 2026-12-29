@@ -604,7 +604,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       spark,
       streamingPipeline(input, uniqueTable("stopped_stream")).toDataflowGraph,
       storageRoot)
-    // Listeners run in registration order, so this one runs after the pipeline's listener.
     val terminated = new CountDownLatch(1)
     val listener = new StreamingQueryListener {
       override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = {}
@@ -617,15 +616,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       updateContext.pipelineExecution.startPipeline()
       assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
       stopAndAwait(updateContext)
+      val atReport = progressOf(updateContext, uniqueTable("stopped_stream"))
       assert(terminated.await(60, TimeUnit.SECONDS), "The stream's termination never arrived.")
 
       val statuses = flowStatuses(updateContext)
       assert(statuses.contains(FlowStatus.STOPPED), s"The flow ended as $statuses.")
       assert(!statuses.contains(FlowStatus.COMPLETED), s"The flow reported COMPLETED: $statuses.")
-      // The stream's own termination came after the run reported, so it must add no event.
-      assertFinalEvents(
-        progressAtTerminal(updateContext, uniqueTable("stopped_stream")),
-        progressOf(updateContext, uniqueTable("stopped_stream")))
+      // The stream's termination must add no event after the run reported.
+      assertFinalEvents(atReport, progressOf(updateContext, uniqueTable("stopped_stream")))
     } finally {
       spark.streams.removeListener(listener)
     }
