@@ -186,13 +186,15 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   /**
    * A streaming table write for the flow, built as the planner builds it. `wrap` changes the query
-   * that the write starts, so a test can change what the query reports.
+   * that the write starts, so a test can change what the query reports. `stopFails` makes the
+   * write's own stop throw, so a test can fail a stop below `stopFlow`.
    */
   private def streamWriteOf(
       updateContext: TestPipelineUpdateContext,
       flowName: String,
       trigger: Trigger,
-      wrap: StreamingQuery => StreamingQuery): StreamingTableWrite = {
+      wrap: StreamingQuery => StreamingQuery,
+      stopFails: Boolean = false): StreamingTableWrite = {
     val resolved = initializeGraph(updateContext)
     val identifier = fullyQualifiedIdentifier(flowName)
     val checkpoint = Files.createTempDirectory(s"$flowName-checkpoints").resolve("checkpoint")
@@ -206,6 +208,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       destination = resolved.table(identifier),
       sqlConf = Map.empty
     )(streamWriteContext) {
+      override def stop(): Unit = {
+        if (stopFails) throw new IllegalStateException("The flow cannot be stopped.")
+        super.stop()
+      }
       override def startStream(): StreamingQuery = wrap(super.startStream())
     }
   }
@@ -684,17 +690,28 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   test("a stop whose flow cannot be stopped reports FailureStoppingFlow") {
     resetGate()
     val input = newStreamingInput()
+    val flowName = uniqueTable("blocked_stream")
     val updateContext = TestPipelineUpdateContext(
       spark,
-      streamingPipeline(input, uniqueTable("blocked_stream")).toDataflowGraph,
+      streamingPipeline(input, flowName).toDataflowGraph,
       storageRoot)
     @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
     val graphExecution = new TriggeredGraphExecution(
       initializeGraph(updateContext),
       updateContext,
       onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
-      override def stopFlow(pf: FlowExecution): Unit = {
-        throw new IllegalStateException("The flow cannot be stopped.")
+      // The write's own stop throws, so stopFlow is what records the failure to stop.
+      override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
+        val execution = streamWriteOf(
+          updateContext,
+          flow.identifier.table,
+          Trigger.AvailableNow(),
+          query => query,
+          stopFails = true)
+        updateContext.flowProgressEventLogger.recordStart(execution)
+        execution.executeAsync()
+        flowExecutions.put(flow.identifier, execution)
+        execution
       }
     }
     graphExecution.start()
@@ -702,11 +719,15 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
     stopAndAwait(graphExecution)
 
-    val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(uniqueTable("blocked_stream"))))
+    val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(flowName)))
     assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
     assert(
       graphExecution.getRunTerminationReason == expected,
       s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
+    assert(
+      updateContext.eventBuffer.getEvents.exists(e =>
+        e.details == FlowProgress(FlowStatus.FAILED) && e.message.contains("has failed to stop")),
+      s"The flow's events were ${progressOf(updateContext, flowName)}.")
     // A stop once the run has ended, as when its session is closed later, changes nothing.
     graphExecution.stop()
     assert(
