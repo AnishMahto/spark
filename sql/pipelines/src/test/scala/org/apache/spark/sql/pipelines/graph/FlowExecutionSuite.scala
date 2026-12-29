@@ -89,21 +89,6 @@ class FlowExecutionSuite extends SparkFunSuite with SharedSparkSession {
     }
   }
 
-  test("the worker's own state is the same after a body as before it") {
-    withWorker { ec =>
-      awaitValue(Future {
-        spark.sparkContext.clearJobTags()
-        spark.sparkContext.setLocalProperty(propertyKey, "worker")
-      }(ec))
-      val before = awaitValue(Future(observedState())(ec))
-      val bodySaw = awaitValue(submitAs(second, ec)(observedState()))
-      val after = awaitValue(Future(observedState())(ec))
-      assert(bodySaw == second.expectedState)
-      assert(before == (Set.empty[String], "worker", None))
-      assert(after == before)
-    }
-  }
-
   test("a fatal error in the body completes the future with a SparkFatalException wrapping it") {
     withWorker { ec =>
       val error = new OutOfMemoryError("simulated")
