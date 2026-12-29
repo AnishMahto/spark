@@ -17,13 +17,18 @@
 
 package org.apache.spark.sql.pipelines.util
 
+import scala.util.control.NonFatal
+
+import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.SparkSession
 
-object SparkSessionUtils {
+object SparkSessionUtils extends Logging {
 
   /**
    * Sets all SQL configurations specified in `pairs`, calls `f`, and then restores all SQL
-   * configurations.
+   * configurations, in the reverse of the order they were set, so that each is restored under the
+   * confs it was set under. A restore that fails is logged, and the rest are still restored; a
+   * fatal error propagates. So a restore failure never replaces `f`'s own exception.
    */
   def withSqlConf[T](spark: SparkSession, pairs: (String, String)*)(f: => T): T = {
     val conf = spark.conf
@@ -32,9 +37,20 @@ object SparkSessionUtils {
     keys.lazyZip(values).foreach((k, v) => conf.set(k, v))
     try f
     finally {
-      keys.zip(currentValues).foreach {
-        case (key, Some(value)) => conf.set(key, value)
-        case (key, None) => conf.unset(key)
+      // A flow's work has started when `f` returns. A throw here would skip its registration and
+      // leave the work unstoppable, so a failed restore is only logged.
+      keys.zip(currentValues).reverse.foreach { case (key, current) =>
+        try {
+          current match {
+            case Some(value) => conf.set(key, value)
+            case None => conf.unset(key)
+          }
+        } catch {
+          case NonFatal(e) =>
+            logWarning(
+              log"Could not restore SQL conf ${MDC(LogKeys.CONFIG, key)}. It stays set.",
+              e)
+        }
       }
     }
   }
