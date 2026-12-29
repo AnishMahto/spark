@@ -352,7 +352,8 @@ class BatchTableWrite(
       val future = FlowExecution.completingFuture(spark) {
         spark.sparkContext.addJobTag(jobTag)
         try {
-          // Fails rather than succeeds, so that a flow stopped before it writes ends as STOPPED.
+          // A flow stopped before its write starts does not write. The scheduler records it as
+          // STOPPED.
           if (stopped.get()) throw new CancellationException(s"Flow $identifier was stopped.")
           val dataFrameWriter = data.write
           destination.format.foreach(dataFrameWriter.format)
