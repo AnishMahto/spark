@@ -1067,7 +1067,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       val input = newStreamingInput()
       val updateContext = new TestPipelineUpdateContext(
         spark,
-        streamingPipeline(input, s"${kind}_stream").toDataflowGraph,
+        streamingPipeline(input, uniqueTable(s"${kind}_stream")).toDataflowGraph,
         storageRoot) {
         override val eventCallback: PipelineEvent => Unit = { event =>
           eventBuffer.addEvent(event)
