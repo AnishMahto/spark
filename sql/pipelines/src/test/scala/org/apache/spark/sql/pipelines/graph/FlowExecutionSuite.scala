@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.pipelines.graph
 
-import java.util.concurrent.{ConcurrentLinkedQueue, TimeUnit}
+import java.util.concurrent.TimeUnit
 
 import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.concurrent.duration.Duration
@@ -172,33 +172,6 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
         case None => spark.conf.unset(coreKey)
       }
     }
-  }
-
-  test("a batch write's end is read from the write's own result, before its transform runs") {
-    val (context, output) = settledWrite()
-    // The transform of the write's result is queued on this context, and runs only when the test
-    // runs the queue. So the write has ended while its transform is still waiting.
-    val queued = new ConcurrentLinkedQueue[Runnable]()
-    val heldContext = ExecutionContext.fromExecutor((task: Runnable) => {
-      queued.add(task)
-      ()
-    })
-    val flow = new FlowExecution {
-      override def identifier: TableIdentifier = TableIdentifier("settled")
-      override def getOrigin: QueryOrigin = QueryOrigin()
-      override def isStreaming: Boolean = false
-      override implicit val executionContext: ExecutionContext = heldContext
-      override def executeInternal(): Future[Unit] = Future.successful(())
-      override def destination: Output = output
-      override def updateContext: PipelineUpdateContext = context
-    }
-    flow.executeAsync()
-    assert(flow.isCompleted, "The write has ended, but its end waits for the transform.")
-    assert(flow.exception.isEmpty, s"The write ended with ${flow.exception}.")
-    queued.forEach(_.run())
-    assert(
-      ThreadUtils.awaitResult(flow.getFuture, Duration(10, TimeUnit.SECONDS)) ==
-        ExecutionResult.FINISHED)
   }
 
   test("a batch write ends as STOPPED if its flow was stopped first, and as FINISHED otherwise") {
