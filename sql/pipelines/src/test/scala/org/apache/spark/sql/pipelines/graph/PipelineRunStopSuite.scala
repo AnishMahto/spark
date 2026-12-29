@@ -122,6 +122,20 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   private def releaseGate(): Unit = PipelineRunStopSuite.gate.countDown()
 
+  /**
+   * Releases a batch write that was held past the run's report, waits for its job to end, and
+   * fails if the job committed. A stopped job ends as an abort, so a commit means the write ran on.
+   */
+  private def releaseHeldWriteAndCheckCommits(commitsAtReport: Int): Unit = {
+    releaseGate()
+    awaitCondition("The held write's job did not end after its release.")(
+      CommitRecordingProtocol.jobsEnded.get() > 0)
+    val committedAfterReport = CommitRecordingProtocol.commits.get() - commitsAtReport
+    assert(
+      committedAfterReport == 0,
+      s"The write committed after the run reported: $committedAfterReport commits.")
+  }
+
   /** Counts a job into the overlap test, then holds it until the test releases the overlap gate. */
   private def overlapUdf = org.apache.spark.sql.functions.udf((_: Long) => {
     PipelineRunStopSuite.overlapEntered.countDown()
@@ -411,14 +425,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
         stopAndAwait(updateContext)
         val commitsAtReport = CommitRecordingProtocol.commits.get()
-        // The write's task is released only now. Once its job has ended, any commit has happened.
-        releaseGate()
-        awaitCondition("The run's batch job did not end after its release.")(
-          CommitRecordingProtocol.jobsEnded.get() > 0)
-        assert(
-          commitsAtReport == 0 && CommitRecordingProtocol.commits.get() == 0,
-          "The write committed after the run reported: " +
-            s"${CommitRecordingProtocol.commits.get()} commits.")
+        releaseHeldWriteAndCheckCommits(commitsAtReport)
 
         awaitCondition("The run's batch job is still running after the stop.")(
           runJobs.forall(!spark.sparkContext.statusTracker.getActiveJobIds().contains(_))
@@ -947,6 +954,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   test("a batch write stopped while it runs records RUNNING before its STOPPED event") {
     resetGate()
+    CommitRecordingProtocol.reset()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
         uniqueTable("running_mv"),
@@ -954,17 +962,24 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       )
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    updateContext.pipelineExecution.startPipeline()
-    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The batch job never started.")
+    withSQLConf(
+        SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key -> classOf[CommitRecordingProtocol].getName) {
+      updateContext.pipelineExecution.startPipeline()
+      assert(
+        PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+        "The batch job never started.")
 
-    stopAndAwait(updateContext)
+      stopAndAwait(updateContext)
+      val commitsAtReport = CommitRecordingProtocol.commits.get()
 
-    val statuses = progressOf(updateContext, uniqueTable("running_mv"))
-    assert(
-      statuses.dropWhile(_ != FlowStatus.RUNNING) == Seq(FlowStatus.RUNNING, FlowStatus.STOPPED),
-      s"The flow's events were $statuses.")
-    assertFinalEvents(progressAtTerminal(updateContext, uniqueTable("running_mv")), statuses)
-    assertRunReportedAfterFinals(updateContext)
+      val statuses = progressOf(updateContext, uniqueTable("running_mv"))
+      assert(
+        statuses.dropWhile(_ != FlowStatus.RUNNING) == Seq(FlowStatus.RUNNING, FlowStatus.STOPPED),
+        s"The flow's events were $statuses.")
+      assertFinalEvents(progressAtTerminal(updateContext, uniqueTable("running_mv")), statuses)
+      assertRunReportedAfterFinals(updateContext)
+      releaseHeldWriteAndCheckCommits(commitsAtReport)
+    }
   }
 
   test("a fatal error in a flow's stop reports FailureStoppingFlow") {
