@@ -122,4 +122,21 @@ class SparkSessionUtilsSuite extends SharedSparkSession {
       spark.conf.getOption(partitionsKey) == partitionsBefore,
       "The override set before the rejected one was not restored.")
   }
+
+  test("a restore does not write back a conf that the rejected set never reached") {
+    val reachedKey = SQLConf.CASE_SENSITIVE.key
+    assert(!spark.sessionState.conf.contains(reachedKey))
+    intercept[AnalysisException] {
+      SparkSessionUtils.withSqlConf(
+        spark,
+        partitionsKey -> "7",
+        StaticSQLConf.WAREHOUSE_PATH.key -> "unused",
+        reachedKey -> "true") {
+        42
+      }
+    }
+    assert(
+      !spark.sessionState.conf.contains(reachedKey),
+      "A conf that the rejected set never reached was written back.")
+  }
 }
