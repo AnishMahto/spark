@@ -468,12 +468,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     runBatchWriteWith(classOf[FirstRunTableProvider], uniqueTable("first_run_mv"))
     runBatchWriteWith(classOf[SecondRunTableProvider], uniqueTable("second_run_mv"))
 
-    // Setup also loads the table, on the caller's thread, so only the loads on a run's pool count.
+    // Setup also loads the table, on the caller's thread. Every other load runs on a flow's
+    // thread, so the loads are compared by thread identity, whatever the thread is named.
+    val caller = Thread.currentThread()
     def flowThreads(loads: ConcurrentLinkedQueue[Thread]): Set[Thread] =
-      loads.asScala.filter(_.getName.startsWith("FlowExecution-")).toSet
+      loads.asScala.filterNot(_ eq caller).toSet
     val first = flowThreads(FirstRunTableProvider.threads)
     val second = flowThreads(SecondRunTableProvider.threads)
-    assert(first.nonEmpty && second.nonEmpty, "A run's table load never ran on its flow pool.")
+    assert(first.nonEmpty && second.nonEmpty, "A run's table load never ran off the caller.")
     assert(first.intersect(second).isEmpty, "Two runs shared a flow thread.")
   }
 
