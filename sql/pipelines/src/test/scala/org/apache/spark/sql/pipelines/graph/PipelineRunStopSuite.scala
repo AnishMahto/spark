@@ -996,6 +996,44 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
   }
 
+  test("a fatal error after a flow's stop reports FailureStoppingFlow naming the flow") {
+    resetGate()
+    val fatalInput = newStreamingInput()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        uniqueTable("fatal_stream"),
+        query = Option(dfFlowFunc(fatalInput.toDF().filter(blockingUdf(col("value"))))))
+      // Reads the stream, so it stays queued while the stream runs.
+      registerMaterializedView(
+        uniqueTable("queued_mv"),
+        query = sqlFlowFunc(spark, s"SELECT * FROM ${uniqueTable("fatal_stream")}"))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
+    val graphExecution = new TriggeredGraphExecution(
+      initializeGraph(updateContext),
+      updateContext,
+      onCompletion = reason => terminalReasons = terminalReasons :+ reason) {
+      override def stopFlow(pf: FlowExecution): Unit = {
+        super.stopFlow(pf)
+        // scalastyle:off throwerror
+        throw new InternalError("The flow's stop failed after the query stopped.")
+        // scalastyle:on throwerror
+      }
+    }
+    graphExecution.start()
+    awaitCondition("The stream never started.") {
+      progressOf(updateContext, uniqueTable("fatal_stream")).contains(FlowStatus.RUNNING)
+    }
+
+    stopAndAwait(graphExecution)
+
+    val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(uniqueTable("fatal_stream"))))
+    assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
+    assert(terminalReasons.map(_.terminalState) == Seq(RunState.FAILED), "The run was not FAILED.")
+    assert(spark.streams.active.isEmpty, "The stream's query is still active after its stop.")
+  }
+
   test("a stop returns while a flow's stop is still running") {
     resetGate()
     val input = newStreamingInput()
