@@ -370,28 +370,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("stopping a run stops its streaming queries") {
-    resetGate()
-    val input = newStreamingInput()
-    val pipelineDef = streamingPipeline(input, uniqueTable("blocked_stream"))
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    updateContext.pipelineExecution.startPipeline()
-    // The UDF keeps the query active, since a triggered stream would otherwise finish on its own.
-    assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
-    assert(spark.streams.active.nonEmpty, "The stream is not active before the stop.")
-
-    stopAndAwait(updateContext)
-
-    assert(
-      spark.streams.active.isEmpty,
-      s"Streams are still active after the stop: ${spark.streams.active.map(_.name).toSeq}"
-    )
-    // The run reports once, as CANCELED, and awaitReport bounds the wait below the UDF's hold.
-    assert(
-      runStates(updateContext) == Seq(RunState.CANCELED),
-      s"The run reported ${runStates(updateContext)}.")
-  }
-
   test("stopping a run cancels its running batch job and records RUNNING before STOPPED") {
     resetGate()
     CommitRecordingProtocol.reset()
@@ -629,7 +607,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     try {
       updateContext.pipelineExecution.startPipeline()
       assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+      assert(spark.streams.active.nonEmpty, "The stream is not active before the stop.")
       stopAndAwait(updateContext)
+      assert(
+        spark.streams.active.isEmpty,
+        s"Streams are still active after the stop: ${spark.streams.active.map(_.name).toSeq}")
+      assert(
+        runStates(updateContext) == Seq(RunState.CANCELED),
+        s"The run reported ${runStates(updateContext)}.")
       val atReport = progressOf(updateContext, uniqueTable("stopped_stream"))
       assert(terminated.await(60, TimeUnit.SECONDS), "The stream's termination never arrived.")
 
