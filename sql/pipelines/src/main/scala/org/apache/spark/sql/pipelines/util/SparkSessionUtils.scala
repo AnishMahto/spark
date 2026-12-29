@@ -33,13 +33,18 @@ object SparkSessionUtils extends Logging {
     val conf = spark.conf
     val (keys, values) = pairs.unzip
     val currentValues = keys.map(conf.getOption)
+    var setCount = 0
     try {
-      keys.lazyZip(values).foreach((k, v) => conf.set(k, v))
+      keys.lazyZip(values).foreach { (k, v) =>
+        conf.set(k, v)
+        setCount += 1
+      }
       f
     } finally {
       // A flow's work has started when `f` returns. A throw here would skip its registration and
-      // leave the work unstoppable, so a failed restore is only logged.
-      keys.zip(currentValues).reverse.foreach { case (key, current) =>
+      // leave the work unstoppable, so a failed restore is only logged. A rejected set changed
+      // nothing, and the confs after it were never written, so only the confs set are restored.
+      keys.zip(currentValues).take(setCount).reverse.foreach { case (key, current) =>
         try {
           current match {
             case Some(value) => conf.set(key, value)
