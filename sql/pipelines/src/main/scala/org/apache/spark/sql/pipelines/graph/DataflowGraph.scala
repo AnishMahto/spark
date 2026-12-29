@@ -285,7 +285,6 @@ case class DataflowGraph(
 }
 
 object DataflowGraph {
-
   protected[graph] def mapUnique[K, A](input: Seq[A], tpe: String)(f: A => K): Map[K, A] = {
     val grouped = input.groupBy(f)
     grouped.filter(_._2.length > 1).foreach {
