@@ -123,8 +123,8 @@ abstract class GraphExecution(
             messageOpt = Option(s"Flow '${pf.displayName}' has failed to stop.")
           )
         } catch {
-          // The stop's error is the one the run reports, so a FAILED callback that also throws is
-          // attached to it. A fatal error from the callback still propagates.
+          // The stop's error is rethrown, so a FAILED callback that also throws is attached to it
+          // rather than replacing it. A fatal error from the callback still propagates.
           case recordingError: Throwable if !Utils.isFatalError(recordingError) =>
             // addSuppressed rejects the error itself, which a rethrowing callback passes.
             if (recordingError ne e) e.addSuppressed(recordingError)
@@ -135,7 +135,7 @@ abstract class GraphExecution(
       env.flowProgressEventLogger.recordStop(flow)
     } catch {
       // The flow has stopped, so a failing STOPPED callback does not make it fail to stop. It is
-      // logged as a failing SKIPPED callback is, and does not change the run's outcome.
+      // logged and does not change the run's outcome.
       case e: Throwable if !Utils.isFatalError(e) =>
         logWarning(
           log"Failed to record that ${MDC(LogKeys.FLOW_NAME, pf.identifier)} was stopped", e)
