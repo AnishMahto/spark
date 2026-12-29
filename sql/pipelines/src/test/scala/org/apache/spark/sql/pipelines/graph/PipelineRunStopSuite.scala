@@ -111,7 +111,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   private def blockingUdf = org.apache.spark.sql.functions.udf((_: Long) => {
     PipelineRunStopSuite.entered.countDown()
-    PipelineRunStopSuite.gate.await(2, TimeUnit.MINUTES)
+    ExecutionTest.awaitRelease(PipelineRunStopSuite.gate, "The UDF's gate")
     true
   })
 
@@ -139,7 +139,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   /** Counts a job into the overlap test, then holds it until the test releases the overlap gate. */
   private def overlapUdf = org.apache.spark.sql.functions.udf((_: Long) => {
     PipelineRunStopSuite.overlapEntered.countDown()
-    PipelineRunStopSuite.overlapGate.await(2, TimeUnit.MINUTES)
+    ExecutionTest.awaitRelease(PipelineRunStopSuite.overlapGate, "The overlap gate")
     true
   })
 
@@ -394,8 +394,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       )
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    // The UDF gives up on its own only after two minutes, far past this timeout, so only the
-    // stop's cancel can end the job in time.
+    // The UDF's hold expires only after two minutes, far past this timeout, so only the stop's
+    // cancel can end the job in time.
     val jobsBeforeRun = spark.sparkContext.statusTracker.getActiveJobIds().toSet
     withSQLConf(
         SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "10000",
@@ -414,6 +414,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           runJobs.nonEmpty
         }
 
+        // The write must still be running when the stop arrives, so its hold has not expired.
+        assert(
+          progressOf(updateContext, uniqueTable("blocked_mv")).last == FlowStatus.RUNNING,
+          "The batch write ended before the stop.")
         stopAndAwait(updateContext)
         val commitsAtReport = CommitRecordingProtocol.commits.get()
         val statuses = progressOf(updateContext, uniqueTable("blocked_mv"))

@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.pipelines.utils
 
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.{CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
 
 import org.scalatest.Assertions.fail
@@ -40,6 +40,18 @@ import org.apache.spark.sql.pipelines.logging.{
   FlowProgressEventLogger,
   PipelineEvent,
   RunProgress
+}
+
+object ExecutionTest {
+  /**
+   * Waits for the test to release a hold, and fails the work if the hold expires first. A hold that
+   * returned on expiry would let the work it holds finish as though nothing had held it.
+   */
+  def awaitRelease(gate: CountDownLatch, hold: String): Unit = {
+    if (!gate.await(2, TimeUnit.MINUTES)) {
+      throw new IllegalStateException(s"$hold expired before the test released it.")
+    }
+  }
 }
 
 trait ExecutionTest
