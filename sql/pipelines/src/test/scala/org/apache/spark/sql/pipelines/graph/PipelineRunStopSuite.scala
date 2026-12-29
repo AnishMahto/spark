@@ -395,6 +395,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       spark.streams.active.isEmpty,
       s"Streams are still active after the stop: ${spark.streams.active.map(_.name).toSeq}"
     )
+    // The run reports once, as CANCELED, and awaitReport bounds the wait below the UDF's hold.
+    assert(
+      runStates(updateContext) == Seq(RunState.CANCELED),
+      s"The run reported ${runStates(updateContext)}.")
   }
 
   test("stopping a run cancels its running batch job") {
@@ -1012,43 +1016,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
     val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(uniqueTable("fatal_stream"))))
     assert(terminalReasons == Seq(expected), s"The run reported $terminalReasons.")
-  }
-
-  test("a stop of a run whose UDF is held reports without waiting for the UDF") {
-    resetGate()
-    val input = newStreamingInput()
-    val updateContext = TestPipelineUpdateContext(
-      spark,
-      streamingPipeline(input, uniqueTable("blocked_stream")).toDataflowGraph,
-      storageRoot)
-    val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
-    var stopper: Thread = null
-    try {
-      assert(
-        PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
-        "The run never reached its blocking UDF."
-      )
-      // The run has published its graph, so the stop reaches it.
-      val (stopThread, stopError) = runInThread {
-        assert(updateContext.pipelineExecution.graphExecution.nonEmpty)
-        stopAndAwait(updateContext)
-      }
-      stopper = stopThread
-      stopper.join(30 * 1000)
-
-      assert(!stopper.isAlive, "The stop did not return within 30 seconds.")
-      assert(stopError.get() == null, s"The stop failed: ${stopError.get()}")
-      runner.join(60 * 1000)
-      assert(!runner.isAlive, "runPipeline did not return after the stop.")
-      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
-      // The stopped run reports one terminal event, and it is a cancellation, not a completion.
-      val states = runStates(updateContext)
-      assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
-    } finally {
-      releaseGate()
-      runner.join(60 * 1000)
-      if (stopper != null) stopper.join(60 * 1000)
-    }
   }
 
   test("a stop returns while a flow's stop is still running") {
