@@ -28,7 +28,7 @@ object SparkSessionUtils extends Logging {
    * Sets all SQL configurations specified in `pairs`, calls `f`, and then restores all SQL
    * configurations, in the reverse of the order they were set, so that each is restored under the
    * confs it was set under. A restore that fails is logged, and the rest are still restored; a
-   * fatal error propagates. So a restore failure never replaces `f`'s own exception.
+   * fatal error propagates.
    */
   def withSqlConf[T](spark: SparkSession, pairs: (String, String)*)(f: => T): T = {
     val conf = spark.conf
