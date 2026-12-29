@@ -1998,6 +1998,16 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           terminal.flatMap(_.cause).contains(fatal),
           s"The run's cause was ${terminal.flatMap(_.cause)}, not the fatal error.")
         val statuses = progressOf(updateContext, uniqueTable("fatal_stream"))
+        // The stream is attempted once, and its FAILED event is at ERROR with the fatal cause.
+        assert(
+          statuses.count(_ == FlowStatus.STARTING) == 1,
+          s"The stream's events were $statuses.")
+        assert(
+          failureLevels(updateContext, uniqueTable("fatal_stream")) == Seq(EventLevel.ERROR),
+          "The stream's FAILED event was not recorded once, at ERROR.")
+        assert(
+          failureCarries(updateContext, uniqueTable("fatal_stream"), fatal),
+          "The stream's FAILED event does not carry the fatal error.")
         assertFinalEvents(statusesAtReport, statuses)
         val readerSkips = skipMessages(updateContext, uniqueTable("fatal_stream_reader"))
         assert(
@@ -2252,6 +2262,28 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         event.origin.flowName.contains(flowName) && event.details == FlowProgress(FlowStatus.FAILED)
       }
       .map(_.level)
+  }
+
+  /** The exceptions of a flow's FAILED events, in order. */
+  private def failureErrors(
+      updateContext: TestPipelineUpdateContext,
+      name: String): Seq[Option[Throwable]] = {
+    val flowName = fullyQualifiedIdentifier(name).unquotedString
+    updateContext.eventBuffer.getEvents
+      .filter { event =>
+        event.origin.flowName.contains(flowName) && event.details == FlowProgress(FlowStatus.FAILED)
+      }
+      .map(_.error)
+  }
+
+  /** Whether a flow's FAILED event carries the cause in the chain of its exceptions. */
+  private def failureCarries(
+      updateContext: TestPipelineUpdateContext,
+      name: String,
+      cause: Throwable): Boolean = {
+    failureErrors(updateContext, name).flatten.exists { error =>
+      Iterator.iterate(error)(_.getCause).takeWhile(_ != null).contains(cause)
+    }
   }
 
   test("a retry limit written with surrounding spaces is read as Spark validated it") {
