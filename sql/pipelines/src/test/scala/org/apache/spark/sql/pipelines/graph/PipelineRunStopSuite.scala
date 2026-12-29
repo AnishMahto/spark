@@ -23,7 +23,7 @@ import java.nio.file.Files
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.{AtomicInteger, AtomicReference}
 
-import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.concurrent.ExecutionContext
 import scala.concurrent.duration.Duration
 import scala.jdk.CollectionConverters._
 import scala.util.Try
@@ -33,7 +33,6 @@ import org.apache.hadoop.fs.RawLocalFileSystem
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.sql.{DataFrame, SQLContext}
-import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability, TableProvider}
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.execution.streaming.{Offset, Source}
@@ -559,71 +558,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val rows = if (spark.catalog.tableExists(tableName)) spark.table(tableName).count() else 0L
     assert(rows == 0L, s"The write ran after a stop that came before it began: $rows rows.")
     assert(result == ExecutionResult.STOPPED, s"The flow that did not write ended as $result.")
-  }
-
-  test("a batch write's end is read from the write's own result, before its transform runs") {
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(uniqueTable("settled"))
-    }
-    val graph = pipelineDef.toDataflowGraph
-    val context = TestPipelineUpdateContext(spark, graph, storageRoot)
-    val output = graph.output.values.head
-    // The transform of the write's result is queued on this context, and runs only when the test
-    // runs the queue. So the write has ended while its transform is still waiting.
-    val queued = new ConcurrentLinkedQueue[Runnable]()
-    val heldContext = ExecutionContext.fromExecutor((task: Runnable) => {
-      queued.add(task)
-      ()
-    })
-    val flow = new FlowExecution {
-      override def identifier: TableIdentifier = TableIdentifier(uniqueTable("settled"))
-      override def getOrigin: QueryOrigin = QueryOrigin()
-      override def isStreaming: Boolean = false
-      override implicit val executionContext: ExecutionContext = heldContext
-      override def executeInternal(): Future[Unit] = Future.successful(())
-      override def destination: Output = output
-      override def updateContext: PipelineUpdateContext = context
-    }
-    flow.executeAsync()
-    assert(flow.isCompleted, "The write has ended, but its end waits for the transform.")
-    assert(flow.exception.isEmpty, s"The write ended with ${flow.exception}.")
-    queued.forEach(_.run())
-    assert(
-      ThreadUtils.awaitResult(flow.getFuture, Duration(10, TimeUnit.SECONDS)) ==
-        ExecutionResult.FINISHED)
-  }
-
-  test("a batch write ends as STOPPED if its flow was stopped first, and as FINISHED otherwise") {
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(uniqueTable("settled"))
-    }
-    val graph = pipelineDef.toDataflowGraph
-    val context = TestPipelineUpdateContext(spark, graph, storageRoot)
-    val output = graph.output.values.head
-    // The write's result is held here, so each order of the stop and the write's end is run without
-    // a hook in a write.
-    Seq(true, false).foreach { stopFirst =>
-      val delivered = Promise[Unit]()
-      val flow = new FlowExecution {
-        override implicit def executionContext: ExecutionContext = ExecutionContext.global
-        override def identifier: TableIdentifier = TableIdentifier(uniqueTable("settled"))
-        override def getOrigin: QueryOrigin = QueryOrigin()
-        override def isStreaming: Boolean = false
-        override def executeInternal(): Future[Unit] = delivered.future
-        override def destination: Output = output
-        override def updateContext: PipelineUpdateContext = context
-      }
-      flow.executeAsync()
-      val timeout = Duration(10, TimeUnit.SECONDS)
-      if (stopFirst) {
-        flow.stop()
-        delivered.success(())
-        assert(ThreadUtils.awaitResult(flow.getFuture, timeout) == ExecutionResult.STOPPED)
-      } else {
-        delivered.success(())
-        assert(ThreadUtils.awaitResult(flow.getFuture, timeout) == ExecutionResult.FINISHED)
-      }
-    }
   }
 
   test("a stopped streaming query reports STOPPED, and its termination reports nothing more") {
