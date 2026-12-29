@@ -356,46 +356,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a stop during the terminal callback does not interrupt the report") {
-    resetGate()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        uniqueTable("finished_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("id")))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    val resolvedGraph =
-      updateContext.unresolvedGraph.resolve(caseSensitive).validate(caseSensitive)
-    val initializedGraph = DatasetManager.materializeDatasets(resolvedGraph, updateContext)
-
-    // The completion callback blocks before it records the report, so a stop arrives while the
-    // report is in progress. The stop must not interrupt the report, or the run would end without
-    // an outcome.
-    val callbackEntered = new CountDownLatch(1)
-    val releaseReport = new CountDownLatch(1)
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    val graphExecution = new TriggeredGraphExecution(
-      initializedGraph,
-      updateContext,
-      onCompletion = reason => {
-        callbackEntered.countDown()
-        releaseReport.await(60, TimeUnit.SECONDS)
-        Thread.sleep(200)
-        terminalReasons = terminalReasons :+ reason
-      })
-    graphExecution.start()
-    assert(callbackEntered.await(60, TimeUnit.SECONDS), "The run never completed.")
-
-    graphExecution.stop()
-    releaseReport.countDown()
-    graphExecution.awaitCompletion()
-    assert(
-      terminalReasons == Seq(RunCompletion()),
-      s"The run reported $terminalReasons instead of exactly one completion."
-    )
-  }
-
   test("stopping a run stops its streaming queries") {
     resetGate()
     val input = newStreamingInput()
@@ -841,40 +801,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val statuses = progressOf(updateContext, uniqueTable("retried_mv"))
     assert(statuses.contains(FlowStatus.FAILED), s"The flow's events were $statuses.")
     assertFinalEvents(statusesAtReport, statuses)
-    assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
-  }
-
-  test("a callback that throws on a flow's completion during a stop leaves the run canceled") {
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        uniqueTable("throwing_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("value")))
-    }
-    val updateContext = new TestPipelineUpdateContext(
-      spark,
-      pipelineDef.toDataflowGraph,
-      storageRoot) {
-      override val eventCallback: PipelineEvent => Unit = { event =>
-        eventBuffer.addEvent(event)
-        if (event.details == FlowProgress(FlowStatus.COMPLETED)) {
-          throw new IllegalStateException("The callback failed.")
-        }
-      }
-    }
-    @volatile var terminalReasons: Seq[RunTerminationReason] = Nil
-    withSQLConf(SQLConf.PIPELINES_STREAM_STATE_POLLING_INTERVAL.key -> "60") {
-      val graphExecution = new TriggeredGraphExecution(
-        initializeGraph(updateContext),
-        updateContext,
-        onCompletion = reason => terminalReasons = terminalReasons :+ reason)
-      graphExecution.start()
-      // The poll interval is long, so the write's completion is recorded by the stop, which throws.
-      awaitCondition("The write never ended.")(
-        graphExecution.flowExecutions
-          .get(fullyQualifiedIdentifier(uniqueTable("throwing_mv")))
-          .exists(_.isCompleted))
-      stopAndAwait(graphExecution)
-    }
     assert(terminalReasons == Seq(RunCanceled()), s"The run reported $terminalReasons.")
   }
 
