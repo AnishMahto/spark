@@ -488,7 +488,17 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       storageRoot)
     val heldA = uniqueTable("held_a")
     val heldB = uniqueTable("held_b")
-    val runA = heldRun(heldA)
+    val quickA = uniqueTable("quick_a")
+    // Run A's quick flow ends while its held flow runs, so the pool worker that ran it goes idle.
+    val runA = TestPipelineUpdateContext(
+      spark,
+      new TestGraphRegistrationContext(spark) {
+        registerMaterializedView(
+          heldA,
+          query = dfFlowFunc(spark.range(1).toDF("value").select(overlapUdf(col("value")))))
+        registerMaterializedView(quickA, query = dfFlowFunc(spark.range(1).toDF("value")))
+      }.toDataflowGraph,
+      storageRoot)
     val runB = heldRun(heldB)
     val graphA = new TriggeredGraphExecution(initializeGraph(runA), runA, onCompletion = _ => ())
     val graphB = new TriggeredGraphExecution(initializeGraph(runB), runB, onCompletion = _ => ())
@@ -497,21 +507,21 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     // A canceled flow would otherwise be retried, and the retry would replace the failed attempt.
     withSQLConf(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
       try {
-        // Each run's threads inherit the tag set on the thread that starts the run.
-        spark.addTag(tagA)
+        // Connect's execute thread adds its job tag before it runs the pipeline, and the threads
+        // it starts inherit the tag. The test thread plays that role for each run.
+        spark.sparkContext.addJobTag(tagA)
         graphA.start()
-        spark.removeTag(tagA)
-        spark.addTag(tagB)
+        spark.sparkContext.removeJobTag(tagA)
+        awaitFlowEnd(graphA, quickA)
+        spark.sparkContext.addJobTag(tagB)
         graphB.start()
-        spark.removeTag(tagB)
+        spark.sparkContext.removeJobTag(tagB)
         assert(
           PipelineRunStopSuite.overlapEntered.await(60, TimeUnit.SECONDS),
           "The jobs never began.")
 
-        // interruptTag reads the calling thread's tags, so the tag is set again for the cancel.
-        spark.addTag(tagA)
-        spark.interruptTag(tagA)
-        spark.removeTag(tagA)
+        // Connect cancels an operation's jobs by their job tag.
+        spark.sparkContext.cancelJobsWithTag(tagA, "Run A was canceled.")
         awaitReport(graphA.awaitCompletion())
         assert(
           graphA.flowExecutions.get(fullyQualifiedIdentifier(heldA)).exists(_.exception.isDefined),
