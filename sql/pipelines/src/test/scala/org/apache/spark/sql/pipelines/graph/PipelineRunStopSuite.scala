@@ -1078,16 +1078,17 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     // The flow's start is held at its STARTING event, before the flow runs, so no flow stop is in
     // progress while the run is held. The test requests the stop only once runPipeline is in its
     // report wait, and then holds the run past the termination timeout. A wait bounded by that
-    // timeout returns while the run is still held.
-    val input = {
-      import testImplicits._
-      MemoryStream[Long]
-    }
+    // timeout returns while the run is still held. The micro-batch is held by the gate, so the
+    // query cannot finish on its own before the stop reaches it.
+    resetGate()
+    val input = newStreamingInput()
     val startHeld = new CountDownLatch(1)
     val releaseStart = new CountDownLatch(1)
     val reportWaitEntered = new CountDownLatch(1)
     val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(uniqueTable("held_stream"), query = Option(dfFlowFunc(input.toDF())))
+      registerTable(
+        uniqueTable("held_stream"),
+        query = Option(dfFlowFunc(input.toDF().filter(blockingUdf(col("value"))))))
     }
     val updateContext = new TestPipelineUpdateContext(
       spark,
@@ -1130,6 +1131,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       } finally {
         releaseStart.countDown()
         runner.join(60 * 1000)
+        releaseGate()
       }
       assert(!runner.isAlive, "runPipeline did not return after the stop.")
       assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
