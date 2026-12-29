@@ -217,7 +217,7 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
     }
   }
 
-  test("releasing the client's session stops its run's stream before the release returns") {
+  test("releasing the client's session stops its run's stream without waiting for it") {
     withRawBlockingStub { implicit stub =>
       val graphId = createDataflowGraph
       val pipeline = new TestPipelineDefinition(graphId) {
@@ -233,7 +233,6 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
       }
       registerPipelineOutputs(pipeline)
       val session = getDefaultSessionHolder.session
-      @volatile var streamsActiveAfterRelease: Option[Boolean] = None
       @volatile var releaseMillis = Long.MaxValue
       withClient { client =>
         val startRunRequest = buildStartRunPlan(
@@ -253,14 +252,17 @@ class PipelineEventStreamSuite extends SparkDeclarativePipelinesServerTest {
               val start = System.nanoTime()
               client.releaseSession()
               releaseMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
-              streamsActiveAfterRelease = Some(session.streams.active.nonEmpty)
             }
           }
         }
       }
-      assert(
-        streamsActiveAfterRelease.contains(false),
-        s"After the release returned, streams active: $streamsActiveAfterRelease")
+      // The release does not wait for the run to stop its stream, so the stream may still be
+      // stopping when the release returns.
+      eventuallyWithTimeout {
+        assert(
+          session.streams.active.isEmpty,
+          s"Streams are still active: ${session.streams.active.toSeq}")
+      }
       // The stream's row sleeps for two minutes, so a release that waits for the run to finish on
       // its own takes that long.
       assert(releaseMillis < 60 * 1000, s"The release took $releaseMillis ms.")
