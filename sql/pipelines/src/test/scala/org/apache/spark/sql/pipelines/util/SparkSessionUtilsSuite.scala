@@ -16,6 +16,8 @@
  */
 package org.apache.spark.sql.pipelines.util
 
+import org.apache.logging.log4j.Level
+
 import org.apache.spark.internal.config
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
@@ -62,26 +64,37 @@ class SparkSessionUtilsSuite extends SharedSparkSession {
   }
 
   test("a restore that fails is logged, and the other keys are still restored") {
-    withRejectFlag("false") {
-      val coreBefore = spark.conf.getOption(coreKey)
-      val partitionsBefore = spark.conf.get(partitionsKey)
-      try {
-        val result = SparkSessionUtils.withSqlConf(
-          spark,
-          partitionsKey -> "7",
-          coreKey -> "2") {
-          // The flag is not an override, so the core key cannot be restored under it.
-          spark.conf.set(rejectFlag, "true")
-          42
+    val appender = new LogAppender("a failed SQL conf restore")
+    withLogAppender(appender) {
+      withRejectFlag("false") {
+        val coreBefore = spark.conf.getOption(coreKey)
+        val partitionsBefore = spark.conf.get(partitionsKey)
+        try {
+          val result = SparkSessionUtils.withSqlConf(
+            spark,
+            partitionsKey -> "7",
+            coreKey -> "2") {
+            // The flag is not an override, so the core key cannot be restored under it.
+            spark.conf.set(rejectFlag, "true")
+            42
+          }
+          assert(result == 42)
+          assert(spark.conf.get(partitionsKey) == partitionsBefore)
+          assert(
+            spark.conf.getOption(coreKey).contains("2"),
+            "The rejected restore changed the key.")
+        } finally {
+          spark.conf.set(rejectFlag, "false")
+          restoreCoreConf(coreBefore)
         }
-        assert(result == 42)
-        assert(spark.conf.get(partitionsKey) == partitionsBefore)
-        assert(spark.conf.getOption(coreKey).contains("2"), "The rejected restore changed the key.")
-      } finally {
-        spark.conf.set(rejectFlag, "false")
-        restoreCoreConf(coreBefore)
       }
     }
+    assert(
+      appender.loggingEvents.exists { event =>
+        event.getLevel == Level.WARN &&
+          event.getMessage.getFormattedMessage.contains(s"Could not restore SQL conf $coreKey")
+      },
+      "The failed restore was not logged as a warning.")
   }
 
   test("a restore failure does not replace the exception of the body") {
