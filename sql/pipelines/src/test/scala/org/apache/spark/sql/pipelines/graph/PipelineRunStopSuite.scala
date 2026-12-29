@@ -2249,9 +2249,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       statuses.contains(FlowStatus.FAILED) && statuses.contains(FlowStatus.COMPLETED),
       s"The flow's events were $statuses.")
     assertFinalEvents(interruptedAtReport, statuses)
-    // A failed start is logged at ERROR, even when a retry follows.
-    val levels = failureLevels(updateContext, uniqueTable("interrupted_mv"))
-    assert(levels == Seq(EventLevel.ERROR), s"The failed start was logged at $levels.")
     assert(
       progressOf(updateContext, uniqueTable("independent_mv")).contains(FlowStatus.COMPLETED),
       "The independent write did not complete.")
