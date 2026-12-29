@@ -29,7 +29,6 @@ import java.util.concurrent.{
 import scala.jdk.CollectionConverters._
 import scala.util.control.NoStackTrace
 
-import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.util.ThreadUtils
 
@@ -53,7 +52,7 @@ import org.apache.spark.util.ThreadUtils
  * DataflowGraphTransformer.withDataflowGraphTransformer.
  * @param graph: Any Dataflow Graph
  */
-class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable with Logging {
+class DataflowGraphTransformer(graph: DataflowGraph) extends AutoCloseable {
   import DataflowGraphTransformer._
 
   private var tables: Seq[Table] = graph.tables
