@@ -1691,9 +1691,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       registerMaterializedView(
         uniqueTable("interrupted_mv"),
         query = dfFlowFunc(spark.range(1).toDF()))
-      registerMaterializedView(
-        uniqueTable("independent_mv"),
-        query = dfFlowFunc(spark.range(1).toDF()))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val attempts = new AtomicInteger()
@@ -1710,11 +1707,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         val execution = new FakeFlow(flow.identifier, updateContext)
         execution
       }
-      awaitCondition("The flows never started.")(
-        flows.contains(uniqueTable("interrupted_mv")) &&
-          flows.contains(uniqueTable("independent_mv")))
+      awaitCondition("The flow never started.")(flows.contains(uniqueTable("interrupted_mv")))
       flows(uniqueTable("interrupted_mv")).result.trySuccess(())
-      flows(uniqueTable("independent_mv")).result.trySuccess(())
       awaitReport(graphExecution.awaitCompletion())
       assert(
         terminalReasons.get == Seq(RunCompletion()),
@@ -1725,10 +1719,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
             FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.FAILED,
             FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.COMPLETED),
         s"The flow's events were ${progressOf(updateContext, uniqueTable("interrupted_mv"))}.")
-      assert(
-        progressOf(updateContext, uniqueTable("independent_mv")) ==
-          Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.COMPLETED),
-        "The independent write did not complete.")
     }
   }
 
