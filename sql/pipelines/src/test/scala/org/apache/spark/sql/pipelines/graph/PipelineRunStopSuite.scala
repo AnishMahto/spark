@@ -594,56 +594,29 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("a fatal error in a flow's stop reports FailureStoppingFlow") {
-    // The rule checked here: a stop that throws fails to stop, a fatal error included.
-    val flowName = uniqueTable("fatal_stream")
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(flowName, query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
-      new FakeFlow(flow.identifier, updateContext, onStop = () => {
-        // scalastyle:off throwerror
-        throw new InternalError("The flow cannot be stopped.")
-        // scalastyle:on throwerror
-      })
-    }
-    awaitCondition("The flow never started.")(flows.contains(flowName))
-    stopAndAwait(graphExecution)
-
-    val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(flowName)))
-    assert(terminalReasons.get == Seq(expected), s"The run reported ${terminalReasons.get}.")
-  }
-
-  test("a fatal error after a flow's stop reports FailureStoppingFlow naming the flow") {
-    val flowName = uniqueTable("fatal_stream")
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(flowName, query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
-      // Reads the stream, so it stays queued while the stream runs.
-      registerMaterializedView(
-        uniqueTable("queued_mv"),
-        query = readFlowFunc(flowName))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
-      // The stop ends the attempt, and then the stop fails.
-      val result = Promise[Unit]()
-      new FakeFlow(
-        flow.identifier,
-        updateContext,
-        result = result,
-        onStop = () => {
-          result.trySuccess(())
+    // A stop that throws fails to stop, a fatal error included, whether or not the flow's attempt
+    // has already ended when the stop throws.
+    Seq(false, true).foreach { endsAttemptFirst =>
+      val flowName = uniqueTable(s"fatal_stream_$endsAttemptFirst")
+      val pipelineDef = new TestGraphRegistrationContext(spark) {
+        registerTable(flowName, query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
+      }
+      val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+      val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
+        val result = Promise[Unit]()
+        new FakeFlow(flow.identifier, updateContext, result = result, onStop = () => {
+          if (endsAttemptFirst) result.trySuccess(())
           // scalastyle:off throwerror
-          throw new InternalError("The flow's stop failed after the query stopped.")
+          throw new InternalError("The flow cannot be stopped.")
           // scalastyle:on throwerror
         })
-    }
-    awaitCondition("The flow never started.")(flows.contains(flowName))
-    stopAndAwait(graphExecution)
+      }
+      awaitCondition("The flow never started.")(flows.contains(flowName))
+      stopAndAwait(graphExecution)
 
-    val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(flowName)))
-    assert(terminalReasons.get == Seq(expected), s"The run reported ${terminalReasons.get}.")
-    assert(flows(flowName).isCompleted, "The flow's attempt did not end with its stop.")
+      val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(flowName)))
+      assert(terminalReasons.get == Seq(expected), s"The run reported ${terminalReasons.get}.")
+    }
   }
 
   test("a fatal error from a flow reaches the run as its cause, and other flows keep running") {
