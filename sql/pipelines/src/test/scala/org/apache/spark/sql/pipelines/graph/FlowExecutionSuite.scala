@@ -19,7 +19,7 @@ package org.apache.spark.sql.pipelines.graph
 
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeUnit}
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
 
 import scala.concurrent.{ExecutionContext, Future, Promise, TimeoutException}
 import scala.concurrent.duration.Duration
@@ -477,13 +477,21 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val graph = initializeGraph(updateContext)
+    val commits = new AtomicInteger()
+    ScriptedCommitProtocol.onCommitJob = () => commits.incrementAndGet()
     val flow = batchWrite(updateContext, graph, uniqueTable("unstarted_mv"))
     flow.stop()
-    flow.executeAsync()
-    // The write has ended once its attempt does, so its rows are read only after that.
-    val result = ThreadUtils.awaitResult(flow.getFuture, awaitTimeout)
+    // The write commits on its own thread, so the commit protocol is set until the write has ended.
+    val result = withSQLConf(
+        SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key -> classOf[ScriptedCommitProtocol].getName) {
+      flow.executeAsync()
+      ThreadUtils.awaitResult(flow.getFuture, awaitTimeout)
+    }
     val tableName = fullyQualifiedIdentifier(uniqueTable("unstarted_mv")).unquotedString
     val rows = spark.table(tableName).count()
+    assert(
+      commits.get == 0,
+      s"The write committed ${commits.get} times after a stop that came before it began.")
     assert(rows == 0L, s"The write wrote $rows rows after a stop that came before it began.")
     assert(
       result == ExecutionResult.STOPPED,
