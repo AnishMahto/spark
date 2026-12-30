@@ -215,10 +215,12 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       stopSignal = stopSignal) {
       override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
         val execution = fake(flow)
-        started(flow.identifier.table) = execution
         updateContext.flowProgressEventLogger.recordStart(execution)
         execution.executeAsync()
         flowExecutions.put(flow.identifier, execution)
+        // Published last: a test that sees the flow here finds its start recorded and its attempt
+        // registered, so a poll on the map waits for the start, not for the fake's creation.
+        started(flow.identifier.table) = execution
         execution
       }
     }
