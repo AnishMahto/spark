@@ -1197,5 +1197,17 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
         .collect { case FlowProgress(status) if finalStatuses(status) => status }
       assert(finals == Seq(FlowStatus.SKIPPED), s"The flow $name ended with $finals.")
     }
+    // The flow whose startup triggered the stop was started, and the stop then ended its write.
+    val triggerEvents = updateContext.eventBuffer.getEvents
+      .filter(_.origin.flowName.contains(plannedNames.head))
+      .map(_.details)
+    assert(
+      triggerEvents == Seq(
+        FlowProgress(FlowStatus.QUEUED),
+        FlowProgress(FlowStatus.PLANNING),
+        FlowProgress(FlowStatus.STARTING),
+        FlowProgress(FlowStatus.RUNNING),
+        FlowProgress(FlowStatus.STOPPED)),
+      s"The trigger flow's events were $triggerEvents.")
   }
 }
