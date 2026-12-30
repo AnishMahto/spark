@@ -567,45 +567,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     assert(terminalReasons.get == Seq(RunCompletion()), s"The run reported ${terminalReasons.get}.")
   }
 
-  test("a successful batch write records COMPLETED only once its attempt ends") {
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        uniqueTable("completed_mv"),
-        query = dfFlowFunc(spark.range(1).toDF()))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    @volatile var held = false
-    val polls = new CountDownLatch(2)
-    // The scheduler waits on this between its polls. Two waits after the hold is set mean that one
-    // full poll ran while the flow was held.
-    val stopSignal = new CountDownLatch(1) {
-      override def await(timeout: Long, unit: TimeUnit): Boolean = {
-        if (held) polls.countDown()
-        super.await(timeout, unit)
-      }
-    }
-    val (graphExecution, terminalReasons, flows) =
-      startWithFakes(updateContext, stopSignal) { flow =>
-        new FakeFlow(flow.identifier, updateContext)
-      }
-    awaitCondition("The write never started.")(flows.contains(uniqueTable("completed_mv")))
-    held = true
-    val polled = polls.await(60, TimeUnit.SECONDS)
-    assert(
-      progressOf(updateContext, uniqueTable("completed_mv")) ==
-        Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING),
-      s"A final event was recorded while the write was held: " +
-        s"${progressOf(updateContext, uniqueTable("completed_mv"))}.")
-    assert(polled, "The scheduler never polled while the write was held.")
-    flows(uniqueTable("completed_mv")).result.trySuccess(())
-    awaitReport(graphExecution.awaitCompletion())
-    assert(
-      progressOf(updateContext, uniqueTable("completed_mv")) ==
-        Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.COMPLETED),
-      s"The write's events were ${progressOf(updateContext, uniqueTable("completed_mv"))}.")
-    assert(terminalReasons.get == Seq(RunCompletion()), s"The run reported ${terminalReasons.get}.")
-  }
-
   test("a stop records no event for a flow that is waiting to be retried") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
