@@ -19,7 +19,7 @@ package org.apache.spark.sql.pipelines.graph
 import java.io.InterruptedIOException
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
-import java.util.concurrent.{CountDownLatch, TimeoutException, TimeUnit}
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.collection.concurrent.TrieMap
@@ -49,6 +49,16 @@ object PipelineRunStopSuite {
 
   /** Counted down by the UDF when it reaches the gate, so a test knows the run is executing. */
   @volatile var entered: CountDownLatch = new CountDownLatch(1)
+
+  /**
+   * The latches of each case, by case number. A task of an earlier case can start after the next
+   * case has reset the statics, so each UDF takes the latches of the case that built it.
+   */
+  val latchesByCase = new ConcurrentHashMap[Int, (CountDownLatch, CountDownLatch)]()
+  latchesByCase.put(0, (entered, gate))
+
+  /** The number of the case that is running; each reset starts a new one. */
+  @volatile var caseNumber: Int = 0
 
   /** When set, every task of the test's stream fails, so its query fails. */
   @volatile var failTasks: Boolean = false
@@ -81,15 +91,27 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   private def uniqueTable(name: String): String = s"${name}_$tableSuffix"
 
-  private def blockingUdf = org.apache.spark.sql.functions.udf((_: Long) => {
-    PipelineRunStopSuite.entered.countDown()
-    ExecutionTest.awaitRelease(PipelineRunStopSuite.gate, "The UDF's gate")
-    true
-  })
+  /**
+   * Holds the task until its case releases the gate. The UDF reads the latches of the case that
+   * built it, since a task of an earlier case can start after the next case resets the statics.
+   */
+  private def blockingUdf = {
+    val builtFor = PipelineRunStopSuite.caseNumber
+    org.apache.spark.sql.functions.udf((_: Long) => {
+      val (entered, gate) = PipelineRunStopSuite.latchesByCase.get(builtFor)
+      entered.countDown()
+      ExecutionTest.awaitRelease(gate, "The UDF's gate")
+      true
+    })
+  }
 
   private def resetGate(): Unit = {
     PipelineRunStopSuite.gate = new CountDownLatch(1)
     PipelineRunStopSuite.entered = new CountDownLatch(1)
+    PipelineRunStopSuite.caseNumber += 1
+    PipelineRunStopSuite.latchesByCase.put(
+      PipelineRunStopSuite.caseNumber,
+      (PipelineRunStopSuite.entered, PipelineRunStopSuite.gate))
   }
 
   private def releaseGate(): Unit = PipelineRunStopSuite.gate.countDown()
