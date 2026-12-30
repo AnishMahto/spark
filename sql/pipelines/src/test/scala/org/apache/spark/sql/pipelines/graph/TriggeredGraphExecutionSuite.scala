@@ -616,6 +616,11 @@ class TriggeredGraphExecutionSuite extends ExecutionTest with SharedSparkSession
       "No row reached the delayed UDF.")
     graphExecution.stop()
     graphExecution.awaitCompletion()
+    // The run reports once, as CANCELED, after the final events of its flows.
+    assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
+    assertTerminalEvents(
+      updateContext.eventBuffer.getEvents,
+      Seq("input_table", "query_with_delay", "x").map(name => eventLogName(name)))
     TriggeredGraphExecutionSuite.delayGate.countDown()
     assert(
       getFlowsWithState(graphExecution, StreamState.SUCCESSFUL) == Set(
