@@ -26,6 +26,7 @@ import scala.collection.concurrent.TrieMap
 import scala.concurrent.Promise
 import scala.util.Try
 
+import com.google.common.util.concurrent.Uninterruptibles
 import org.apache.hadoop.fs.RawLocalFileSystem
 
 import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
@@ -1104,6 +1105,49 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         s"The events at return were ${eventsAtReturn.map(_.details)}.")
       assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
     }
+  }
+
+  test("a run whose flow fails to stop reports FAILED, naming the flow, at runPipeline") {
+    val name = uniqueTable("blocked_stream")
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(
+        name,
+        query = Option(dfFlowFunc(
+          spark.readStream.format(classOf[ScriptedSourceProvider].getName).load())))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    // The offset read ignores interrupts, so the query outlasts the stop's termination timeout.
+    ScriptedSourceProvider.offsetRead = () => {
+      entered.countDown()
+      Uninterruptibles.awaitUninterruptibly(release, 2, TimeUnit.MINUTES)
+      None
+    }
+    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "1000") {
+      val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
+      try {
+        assert(entered.await(60, TimeUnit.SECONDS), "The stream never began its offset read.")
+        updateContext.pipelineExecution.requestStop()
+        runner.join(60 * 1000)
+        assert(!runner.isAlive, "runPipeline did not return after the stop.")
+        assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+      } finally {
+        release.countDown()
+        ScriptedSourceProvider.offsetRead = () => None
+        runner.join(60 * 1000)
+      }
+    }
+    // The run's terminal event is its FAILED, with the failed stop's message and no cause, which
+    // is the event that Spark Connect maps to PIPELINE_RUN_FAILED.
+    val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(name)))
+    val failures =
+      updateContext.eventBuffer.getEvents.filter(_.details == RunProgress(RunState.FAILED))
+    assert(failures.size == 1, s"The run recorded ${failures.size} FAILED events.")
+    assert(
+      failures.head.message == expected.message,
+      s"The run's FAILED message was ${failures.head.message}.")
+    assert(failures.head.error.isEmpty, s"The run's FAILED event carried ${failures.head.error}.")
   }
 
   test("a stop during setup is observed at a safe point, and the run ends as CANCELED") {
