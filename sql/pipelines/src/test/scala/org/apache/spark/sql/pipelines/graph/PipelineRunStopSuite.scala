@@ -94,10 +94,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   private def releaseGate(): Unit = PipelineRunStopSuite.gate.countDown()
 
-  /**
-   * Releases a batch write that was held past the run's report, waits for its job to end, and
-   * fails if the job committed. A stopped job ends as an abort, so a commit means the write ran on.
-   */
   /** Counts a job into the overlap test, then holds it until the test releases the overlap gate. */
   private def overlapUdf = org.apache.spark.sql.functions.udf((_: Long) => {
     PipelineRunStopSuite.overlapEntered.countDown()
@@ -105,22 +101,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     true
   })
 
-  /**
-   * Returns the query as a proxy that holds its `awaitTermination` until the gate is released, and
-   * otherwise delegates every call. The query runs and ends on its own, so a test can hold a
-   * stream's attempt after its query has left the registry. The attempt completes when its
-   * `awaitTermination` returns, which is when its query has terminated, so the held call keeps
-   * the attempt open.
-   */
-  /**
-   * Runs the test streams' attempts. The global pool is too small for the streams a test holds in a
-   * stop, so a stop that is held there blocks the stops of the other streams.
-   */
-  /**
-   * A streaming table write for the flow, built as the planner builds it. `wrap` changes the query
-   * that the write starts, so a test can change what the query reports. `stopFails` makes the
-   * write's own stop throw, so a test can fail a stop below `stopFlow`.
-   */
   override def afterEach(): Unit = {
     releaseGate()
     HoldingLocalFileSystem.onCheckpointDir = () => ()
