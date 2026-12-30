@@ -19,12 +19,14 @@ package org.apache.spark.sql.pipelines.graph
 
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.{ExecutionContext, Future, Promise, TimeoutException}
 import scala.concurrent.duration.Duration
 import scala.util.Try
 
 import com.google.common.util.concurrent.Uninterruptibles
+import org.apache.hadoop.mapreduce.JobContext
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.{JobArtifactSet, JobArtifactState}
@@ -33,6 +35,7 @@ import org.apache.spark.sql.{DataFrame, SQLContext}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability, TableProvider}
 import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.execution.datasources.SQLHadoopMapReduceCommitProtocol
 import org.apache.spark.sql.execution.streaming.{Offset, Source}
 import org.apache.spark.sql.functions.{col, udf}
 import org.apache.spark.sql.internal.SQLConf
@@ -269,6 +272,7 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
     spark.streams.active.foreach(q => Try(q.stop()))
     ScriptedSourceProvider.offsetRead = () => None
     ScriptedTableProvider.onLoad = () => ()
+    ScriptedCommitProtocol.onAbortJob = () => ()
     super.afterEach()
   }
 
@@ -376,42 +380,46 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("a batch write's stop, with the largest timeout, returns only after the write ends") {
-    val loaded = new CountDownLatch(1)
+    resetGate()
+    val aborted = new CountDownLatch(1)
     val release = new CountDownLatch(1)
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
-        uniqueTable("held_load_mv"),
-        query = dfFlowFunc(spark.range(1).toDF()),
-        format = Option(classOf[ScriptedTableProvider].getName))
+        uniqueTable("cancelled_mv"),
+        query = dfFlowFunc(spark.range(3).toDF("value").filter(gatedUdf(col("value")))))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val graph = initializeGraph(updateContext)
-    val flow = batchWrite(updateContext, graph, uniqueTable("held_load_mv"))
-    // Set after the graph is initialized, so only the write's load is held.
-    ScriptedTableProvider.onLoad = () => {
-      loaded.countDown()
-      ExecutionTest.awaitRelease(release, "The table's load hold")
+    val flow = batchWrite(updateContext, graph, uniqueTable("cancelled_mv"))
+    // The write aborts its job once the stop cancels it. The abort holds the write open until the
+    // test releases it, so the write is still running after its job has ended.
+    ScriptedCommitProtocol.onAbortJob = () => {
+      aborted.countDown()
+      ExecutionTest.awaitRelease(release, "The abort hold")
     }
     withSQLConf(
+        SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key -> classOf[ScriptedCommitProtocol].getName,
         SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> Long.MaxValue.toString) {
       flow.executeAsync()
-      assert(loaded.await(60, TimeUnit.SECONDS), "The write never loaded its table.")
-      val (stopper, stopError) = runInThread(flow.stop())
+      assert(
+        FlowExecutionSuite.entered.await(60, TimeUnit.SECONDS),
+        "The write's job never started.")
+      // Whether the write had ended is recorded on the stopper's thread, as stop returns.
+      val endedAtStopReturn = new AtomicBoolean(false)
+      val (stopper, stopError) = runInThread {
+        flow.stop()
+        endedAtStopReturn.set(flow.isCompleted)
+      }
       try {
-        // A stop that waits for the write stays parked in that wait while the write is held.
-        val deadline = System.nanoTime() + TimeUnit.MINUTES.toNanos(1)
-        while (!Set(Thread.State.WAITING, Thread.State.TIMED_WAITING).contains(stopper.getState)) {
-          assert(stopper.isAlive, "The stop returned while the write was held.")
-          assert(System.nanoTime() < deadline, "The stop never began to wait for the write.")
-          Thread.sleep(10)
-        }
+        assert(aborted.await(60, TimeUnit.SECONDS), "The write never aborted its cancelled job.")
+        assert(!flow.isCompleted, "The write ended while its abort was held.")
       } finally {
         release.countDown()
       }
       stopper.join(60 * 1000)
-      assert(!stopper.isAlive, "The stop did not return after the write ended.")
+      assert(!stopper.isAlive, "The stop did not return once the write was released.")
       assert(stopError.get() == null, s"The stop failed: ${stopError.get()}")
-      assert(flow.isCompleted, "The stop returned before the write ended.")
+      assert(endedAtStopReturn.get(), "The stop returned before the write ended.")
     }
   }
 
@@ -624,4 +632,21 @@ class ScriptedTableProvider extends TableProvider {
 object ScriptedTableProvider {
   /** The function that each table load runs. A test sets it, and by default it does nothing. */
   @volatile var onLoad: () => Unit = () => ()
+}
+
+/**
+ * A file commit protocol whose abort runs the function that the test sets in
+ * `ScriptedCommitProtocol.onAbortJob`, on the write's thread, before the write returns.
+ */
+class ScriptedCommitProtocol(jobId: String, path: String, dynamicPartitionOverwrite: Boolean)
+    extends SQLHadoopMapReduceCommitProtocol(jobId, path, dynamicPartitionOverwrite) {
+  override def abortJob(jobContext: JobContext): Unit = {
+    super.abortJob(jobContext)
+    ScriptedCommitProtocol.onAbortJob()
+  }
+}
+
+object ScriptedCommitProtocol {
+  /** The function that each aborted job runs. A test sets it, and by default it does nothing. */
+  @volatile var onAbortJob: () => Unit = () => ()
 }
