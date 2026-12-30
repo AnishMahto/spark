@@ -659,6 +659,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       registerMaterializedView(
         uniqueTable("fatal_read_mv"),
         query = sqlFlowFunc(spark, s"SELECT * FROM ${uniqueTable("fatal_mv")}"))
+      // Becomes runnable only once independent_mv has completed, which follows the fatal FAILED.
+      registerMaterializedView(
+        uniqueTable("after_independent_mv"),
+        query = sqlFlowFunc(spark, s"SELECT * FROM ${uniqueTable("independent_mv")}"))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val fatalAttempts = new AtomicInteger()
@@ -672,6 +676,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         val execution = new FakeFlow(flow.identifier, updateContext)
         val isFatalFlow = flow.identifier == fullyQualifiedIdentifier(uniqueTable("fatal_mv"))
         if (isFatalFlow && fatalAttempts.incrementAndGet() > 1) execution.result.trySuccess(())
+        if (flow.identifier == fullyQualifiedIdentifier(uniqueTable("after_independent_mv"))) {
+          execution.result.trySuccess(())
+        }
         execution
       }
       awaitCondition("The flows never started.")(
@@ -686,6 +693,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         s"The attempt's exception was ${flows(uniqueTable("fatal_mv")).exception}.")
       // The independent flow completes only if the run keeps scheduling after the fatal error.
       flows(uniqueTable("independent_mv")).result.trySuccess(())
+      // The flow that waits on the independent flow starts after the fatal error, so the run keeps
+      // starting flows once a fatal error has failed one.
+      awaitCondition("The flow after the independent flow never completed.")(
+        progressOf(updateContext, uniqueTable("after_independent_mv")) ==
+          Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.COMPLETED))
       awaitReport(graphExecution.awaitCompletion())
       assert(
         fatalAttempts.get() == 1,
