@@ -31,6 +31,7 @@ import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.{JobArtifactSet, JobArtifactState}
 import org.apache.spark.internal.config
+import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.sql.{DataFrame, SQLContext}
 import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.connector.catalog.{Table, TableCapability, TableProvider}
@@ -246,6 +247,39 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("a batch write's attempt does not end while its commit is held") {
+    val committed = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        uniqueTable("held_commit_mv"),
+        query = dfFlowFunc(spark.range(3).toDF("value")))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val flow = batchWrite(
+      updateContext,
+      initializeGraph(updateContext),
+      uniqueTable("held_commit_mv"))
+    // The commit runs after the write's job has ended, so the hold is the only thing left open.
+    ScriptedCommitProtocol.onCommitJob = () => {
+      committed.countDown()
+      ExecutionTest.awaitRelease(release, "The commit's hold")
+    }
+    withSQLConf(
+        SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key -> classOf[ScriptedCommitProtocol].getName) {
+      try {
+        flow.executeAsync()
+        assert(committed.await(60, TimeUnit.SECONDS), "The write never reached its commit.")
+        assert(!flow.isCompleted, "The attempt ended while its commit was held.")
+      } finally {
+        release.countDown()
+      }
+      assert(
+        ThreadUtils.awaitResult(flow.getFuture, awaitTimeout) == ExecutionResult.FINISHED,
+        "The write did not finish once its commit returned.")
+    }
+  }
+
   private val tableSuffix = java.util.UUID.randomUUID().toString.replace("-", "")
 
   private def uniqueTable(name: String): String = s"${name}_$tableSuffix"
@@ -284,6 +318,7 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
     ScriptedSourceProvider.offsetRead = () => None
     ScriptedTableProvider.onLoad = () => ()
     ScriptedCommitProtocol.onAbortJob = () => ()
+    ScriptedCommitProtocol.onCommitJob = () => ()
     super.afterEach()
   }
 
@@ -664,9 +699,19 @@ class ScriptedCommitProtocol(jobId: String, path: String, dynamicPartitionOverwr
     super.abortJob(jobContext)
     ScriptedCommitProtocol.onAbortJob()
   }
+
+  override def commitJob(
+      jobContext: JobContext,
+      taskCommits: Seq[FileCommitProtocol.TaskCommitMessage]): Unit = {
+    super.commitJob(jobContext, taskCommits)
+    ScriptedCommitProtocol.onCommitJob()
+  }
 }
 
 object ScriptedCommitProtocol {
   /** The function that each aborted job runs. A test sets it, and by default it does nothing. */
   @volatile var onAbortJob: () => Unit = () => ()
+
+  /** The function that each committed job runs once its commit has run. By default, nothing. */
+  @volatile var onCommitJob: () => Unit = () => ()
 }
