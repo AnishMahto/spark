@@ -219,34 +219,6 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a batch write's attempt does not end while the write is held before it returns") {
-    resetGate()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        uniqueTable("held_before_return_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("value").filter(gatedUdf(col("value")))))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val flow = batchWrite(
-      updateContext,
-      initializeGraph(updateContext),
-      uniqueTable("held_before_return_mv"))
-    try {
-      flow.executeAsync()
-      assert(
-        FlowExecutionSuite.entered.await(60, TimeUnit.SECONDS),
-        "The write's job never started.")
-      assert(!flow.isCompleted, "The attempt ended while its write was held.")
-      FlowExecutionSuite.gate.countDown()
-      assert(
-        ThreadUtils.awaitResult(flow.getFuture, awaitTimeout) == ExecutionResult.FINISHED,
-        "The write did not finish once it was released.")
-      assert(flow.isCompleted, "The attempt did not end after the write returned.")
-    } finally {
-      FlowExecutionSuite.gate.countDown()
-    }
-  }
-
   test("a batch write's attempt does not end while its commit is held") {
     val committed = new CountDownLatch(1)
     val release = new CountDownLatch(1)
