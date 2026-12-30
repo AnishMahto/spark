@@ -19,7 +19,7 @@ package org.apache.spark.sql.pipelines.graph
 import java.io.InterruptedIOException
 import java.nio.channels.ClosedByInterruptException
 import java.nio.file.Files
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{CountDownLatch, TimeoutException, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 
 import scala.collection.concurrent.TrieMap
@@ -390,38 +390,49 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("a stop whose flow cannot be stopped reports FailureStoppingFlow") {
-    val flowName = uniqueTable("blocked_stream")
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(flowName, query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
-      new FakeFlow(flow.identifier, updateContext, onStop = () => {
-        throw new IllegalStateException("The flow cannot be stopped.")
-      })
-    }
-    awaitCondition("The flow never started.")(flows.contains(flowName))
-    stopAndAwait(graphExecution)
+    // A stop that throws fails to stop, and so does one that times out, as a stream's or a batch
+    // write's stop does when its wait runs out.
+    Seq[(String, Throwable)](
+      "stopped" -> new IllegalStateException("The flow cannot be stopped."),
+      "timedOut" -> new TimeoutException("Futures timed out after [1000 milliseconds]")
+    ).foreach { case (kind, stopError) =>
+      val flowName = uniqueTable(s"blocked_stream_$kind")
+      val pipelineDef = new TestGraphRegistrationContext(spark) {
+        registerTable(flowName, query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
+      }
+      val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+      val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
+        new FakeFlow(flow.identifier, updateContext, onStop = () => throw stopError)
+      }
+      awaitCondition("The flow never started.")(flows.contains(flowName))
+      stopAndAwait(graphExecution)
 
-    val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(flowName)))
-    assert(terminalReasons.get == Seq(expected), s"The run reported ${terminalReasons.get}.")
-    assert(
-      progressOf(updateContext, flowName) ==
-        Seq(FlowStatus.QUEUED, FlowStatus.STARTING, FlowStatus.FAILED),
-      s"The flow's events were ${progressOf(updateContext, flowName)}.")
-    val flowFqn = fullyQualifiedIdentifier(flowName).unquotedString
-    val failures = updateContext.eventBuffer.getEvents
-      .filter(e =>
-        e.origin.flowName.contains(flowFqn) && e.details == FlowProgress(FlowStatus.FAILED))
-      .map(_.message)
-    assert(
-      failures == Seq(s"Flow '$flowFqn' has failed to stop."),
-      s"The FAILED messages were $failures.")
-    // A stop once the run has ended, as when its session is closed later, changes nothing.
-    graphExecution.stop()
-    assert(
-      terminalReasons.get == Seq(expected),
-      s"A stop after the report changed the reported reasons: ${terminalReasons.get}.")
+      val expected = FailureStoppingFlow(Seq(fullyQualifiedIdentifier(flowName)))
+      assert(terminalReasons.get == Seq(expected), s"The run reported ${terminalReasons.get}.")
+      val events = Seq(FlowStatus.QUEUED, FlowStatus.STARTING, FlowStatus.FAILED)
+      assert(
+        progressOf(updateContext, flowName) == events,
+        s"The flow's events were ${progressOf(updateContext, flowName)}.")
+      val flowFqn = fullyQualifiedIdentifier(flowName).unquotedString
+      val failures = updateContext.eventBuffer.getEvents
+        .filter(e =>
+          e.origin.flowName.contains(flowFqn) && e.details == FlowProgress(FlowStatus.FAILED))
+        .map(_.message)
+      assert(
+        failures == Seq(s"Flow '$flowFqn' has failed to stop."),
+        s"The FAILED messages were $failures.")
+      // A stop once the run has ended, as when its session is closed later, changes nothing.
+      graphExecution.stop()
+      assert(
+        terminalReasons.get == Seq(expected),
+        s"A stop after the report changed the reported reasons: ${terminalReasons.get}.")
+      // The fake's attempt ends after the report, and its end adds no flow event.
+      flows(flowName).result.trySuccess(())
+      awaitCondition(s"The flow $kind never ended.")(flows(flowName).isCompleted)
+      assert(
+        progressOf(updateContext, flowName) == events,
+        s"A flow event followed the report: ${progressOf(updateContext, flowName)}.")
+    }
   }
 
   test("a successful stream records COMPLETED only once its attempt ends") {
