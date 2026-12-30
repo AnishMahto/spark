@@ -578,10 +578,21 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     withSQLConf(
       SQLConf.PIPELINES_STREAM_STATE_POLLING_INTERVAL.key -> Long.MaxValue.toString,
       SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
-      val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
-        new FakeFlow(flow.identifier, updateContext)
+      val polled = new CountDownLatch(1)
+      val stopSignal = new CountDownLatch(1) {
+        override def await(timeout: Long, unit: TimeUnit): Boolean = {
+          polled.countDown()
+          super.await(timeout, unit)
+        }
       }
+      val (graphExecution, terminalReasons, flows) =
+        startWithFakes(updateContext, stopSignal) { flow =>
+          new FakeFlow(flow.identifier, updateContext)
+        }
       awaitCondition("The failed flow never started.")(flows.contains(uniqueTable("failed_mv")))
+      // The scheduler must be in its poll wait before the failure, or it would record the failure
+      // itself. Once it waits, only the stop ends the wait.
+      assert(polled.await(60, TimeUnit.SECONDS), "The scheduler never entered its poll wait.")
       flows(uniqueTable("failed_mv")).fail(new RuntimeException("The upstream failed."))
       awaitCondition("The failed flow never ended.")(flows(uniqueTable("failed_mv")).isCompleted)
       stopAndAwait(graphExecution)
