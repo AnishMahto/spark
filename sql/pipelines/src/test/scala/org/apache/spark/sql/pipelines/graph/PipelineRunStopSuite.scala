@@ -1814,11 +1814,18 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       "The independent write did not complete.")
   }
 
-  /** Holds the micro-batch at the gate, then fails it while `failTasks` is set. */
-  private def gatedFailingUdf = org.apache.spark.sql.functions.udf((_: Long) => {
-    PipelineRunStopSuite.entered.countDown()
-    ExecutionTest.awaitRelease(PipelineRunStopSuite.gate, "The UDF's gate")
-    if (PipelineRunStopSuite.failTasks) throw new IllegalStateException("The task fails.")
-    true
-  })
+  /**
+   * Holds the micro-batch at the gate, then fails it while `failTasks` is set. The UDF takes the
+   * latches of the case that built it, as `blockingUdf` does.
+   */
+  private def gatedFailingUdf = {
+    val builtFor = PipelineRunStopSuite.caseNumber
+    org.apache.spark.sql.functions.udf((_: Long) => {
+      val (entered, gate) = PipelineRunStopSuite.latchesByCase.get(builtFor)
+      entered.countDown()
+      ExecutionTest.awaitRelease(gate, "The UDF's gate")
+      if (PipelineRunStopSuite.failTasks) throw new IllegalStateException("The task fails.")
+      true
+    })
+  }
 }

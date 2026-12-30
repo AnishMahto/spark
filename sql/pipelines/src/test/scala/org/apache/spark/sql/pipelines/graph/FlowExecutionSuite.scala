@@ -18,7 +18,7 @@
 package org.apache.spark.sql.pipelines.graph
 
 import java.lang.reflect.{InvocationHandler, InvocationTargetException, Method, Proxy}
-import java.util.concurrent.{CountDownLatch, TimeUnit}
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 
 import scala.concurrent.{ExecutionContext, Future, Promise, TimeoutException}
@@ -250,12 +250,19 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
 
   private def uniqueTable(name: String): String = s"${name}_$tableSuffix"
 
-  /** Counts the UDF into `entered`, then holds it at the gate until the test releases it. */
-  private def gatedUdf = udf((_: Long) => {
-    FlowExecutionSuite.entered.countDown()
-    ExecutionTest.awaitRelease(FlowExecutionSuite.gate, "The UDF's gate")
-    true
-  })
+  /**
+   * Counts the UDF into `entered`, then holds it at the gate until the test releases it. The UDF
+   * takes the latches of the case that built it, since a task of an earlier case can start later.
+   */
+  private def gatedUdf = {
+    val builtFor = FlowExecutionSuite.caseNumber
+    udf((_: Long) => {
+      val (entered, gate) = FlowExecutionSuite.latchesByCase.get(builtFor)
+      entered.countDown()
+      ExecutionTest.awaitRelease(gate, "The UDF's gate")
+      true
+    })
+  }
 
   private def failTask(): Boolean = throw new IllegalStateException("The task fails.")
 
@@ -265,6 +272,10 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
   private def resetGate(): Unit = {
     FlowExecutionSuite.gate = new CountDownLatch(1)
     FlowExecutionSuite.entered = new CountDownLatch(1)
+    FlowExecutionSuite.caseNumber += 1
+    FlowExecutionSuite.latchesByCase.put(
+      FlowExecutionSuite.caseNumber,
+      (FlowExecutionSuite.entered, FlowExecutionSuite.gate))
   }
 
   override def afterEach(): Unit = {
@@ -498,6 +509,8 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
         intercept[TimeoutException] { flow.stop() }
       } finally {
         release.countDown()
+        // The write runs on after its hold, so the test waits for it to end.
+        ThreadUtils.awaitReady(flow.getFuture, awaitTimeout)
       }
     }
   }
@@ -567,6 +580,13 @@ object FlowExecutionSuite {
 
   /** Holds the UDF and the source until the test releases it. */
   @volatile var gate: CountDownLatch = new CountDownLatch(1)
+
+  /** The latches of each case, by case number; a `gatedUdf` takes the latches of its case. */
+  val latchesByCase = new ConcurrentHashMap[Int, (CountDownLatch, CountDownLatch)]()
+  latchesByCase.put(0, (entered, gate))
+
+  /** The number of the case that is running; each `resetGate` starts a new one. */
+  @volatile var caseNumber: Int = 0
 }
 
 /**

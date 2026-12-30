@@ -17,7 +17,7 @@
 
 package org.apache.spark.sql.connect.pipelines
 
-import java.util.concurrent.CountDownLatch
+import java.util.concurrent.{ConcurrentHashMap, CountDownLatch}
 
 import scala.collection.mutable.ArrayBuffer
 
@@ -39,6 +39,15 @@ object SparkDeclarativePipelinesServerTest {
 
   /** Holds the held row until a test releases it, so a run stays executing without a sleep. */
   @volatile var heldGate: CountDownLatch = new CountDownLatch(1)
+
+  /**
+   * The latches of each registration of the held row, by registration number. A held row of an
+   * earlier test can start after a later test registers its own, so each row takes its own.
+   */
+  val heldLatchesByRegistration = new ConcurrentHashMap[Int, (CountDownLatch, CountDownLatch)]()
+
+  /** The number of the latest registration of the held row. */
+  @volatile var heldRegistration: Int = 0
 }
 
 /**
@@ -92,13 +101,19 @@ class SparkDeclarativePipelinesServerTest extends SparkConnectServerTest with St
    * Returns the UDF's SQL name. The UDF runs in this JVM, so the test controls it directly.
    */
   protected def registerHeldRowUdf(): String = {
+    SparkDeclarativePipelinesServerTest.heldRegistration += 1
+    val registration = SparkDeclarativePipelinesServerTest.heldRegistration
     SparkDeclarativePipelinesServerTest.heldEntered = new CountDownLatch(1)
     SparkDeclarativePipelinesServerTest.heldGate = new CountDownLatch(1)
+    SparkDeclarativePipelinesServerTest.heldLatchesByRegistration.put(
+      registration,
+      (SparkDeclarativePipelinesServerTest.heldEntered,
+        SparkDeclarativePipelinesServerTest.heldGate))
     getDefaultSessionHolder.session.udf.register("held_row", (value: Long) => {
-      SparkDeclarativePipelinesServerTest.heldEntered.countDown()
-      ExecutionTest.awaitRelease(
-        SparkDeclarativePipelinesServerTest.heldGate,
-        "The held row's gate")
+      val (entered, gate) =
+        SparkDeclarativePipelinesServerTest.heldLatchesByRegistration.get(registration)
+      entered.countDown()
+      ExecutionTest.awaitRelease(gate, "The held row's gate")
       value
     })
     "held_row"
