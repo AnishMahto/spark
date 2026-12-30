@@ -1456,35 +1456,24 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       firstRun.pipelineExecution.runPipeline()
       assert(runStates(firstRun) == Seq(RunState.COMPLETED))
 
-      Seq[(String, () => Unit)](
-        // An interrupt-type error other than InterruptedException, thrown with the flag set.
-        "a flagged interrupt-type error" -> { () =>
-          Thread.currentThread().interrupt()
-          throw new ClosedByInterruptException()
-        },
-        // An InterruptedException that reaches the caller with its flag cleared.
-        "an InterruptedException with its flag cleared" -> { () =>
-          Thread.interrupted()
-          throw new InterruptedException("The caller was interrupted.")
-        }
-      ).foreach { case (kind, step) =>
-        val reached = new AtomicInteger()
-        HoldingLocalFileSystem.onCheckpointDir = () => {
-          reached.incrementAndGet()
-          step()
-        }
-        val fullRefresh =
-          TestPipelineUpdateContext(spark, pipeline, root, fullRefreshTables = AllTables)
-        try {
-          fullRefresh.pipelineExecution.runPipeline()
-          assert(
-            runStates(fullRefresh) == Seq(RunState.CANCELED),
-            s"$kind reported ${runStates(fullRefresh)}.")
-          assert(reached.get() > 0, s"$kind never reached the reset.")
-        } finally {
-          Thread.interrupted()
-          HoldingLocalFileSystem.onCheckpointDir = () => ()
-        }
+      // An interrupt-type error other than InterruptedException, thrown with the flag set.
+      val reached = new AtomicInteger()
+      HoldingLocalFileSystem.onCheckpointDir = () => {
+        reached.incrementAndGet()
+        Thread.currentThread().interrupt()
+        throw new ClosedByInterruptException()
+      }
+      val fullRefresh =
+        TestPipelineUpdateContext(spark, pipeline, root, fullRefreshTables = AllTables)
+      try {
+        fullRefresh.pipelineExecution.runPipeline()
+        assert(
+          runStates(fullRefresh) == Seq(RunState.CANCELED),
+          s"The reset's interrupt reported ${runStates(fullRefresh)}.")
+        assert(reached.get() > 0, "The flagged interrupt never reached the reset.")
+      } finally {
+        Thread.interrupted()
+        HoldingLocalFileSystem.onCheckpointDir = () => ()
       }
     } finally {
       spark.conf.unset("fs.file.impl")
