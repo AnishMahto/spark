@@ -151,12 +151,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  /** Waits until the flow's execution has ended, so that its events are final. */
-  private def awaitFlowEnd(graphExecution: TriggeredGraphExecution, name: String): Unit = {
-    awaitCondition(s"The flow $name did not end.")(
-      graphExecution.flowExecutions.get(fullyQualifiedIdentifier(name)).exists(_.isCompleted))
-  }
-
   /**
    * Requests the stop of a started run, then waits for its control thread to report. A stop does
    * not wait, so a test that reads the run's outcome waits through this.
@@ -309,7 +303,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         spark.sparkContext.addJobTag(tagA)
         graphA.start()
         spark.sparkContext.removeJobTag(tagA)
-        awaitFlowEnd(graphA, quickA)
+        awaitCondition(s"The flow $quickA did not end.")(
+          graphA.flowExecutions.get(fullyQualifiedIdentifier(quickA)).exists(_.isCompleted))
         spark.sparkContext.addJobTag(tagB)
         graphB.start()
         spark.sparkContext.removeJobTag(tagB)
