@@ -886,6 +886,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       awaitCondition("The fatal failure was never recorded.")(
         progressOf(updateContext, uniqueTable("fatal_mv")) ==
           Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.FAILED))
+      // The attempt's exception is the fatal error itself, not a wrapper around it.
+      assert(
+        flows(uniqueTable("fatal_mv")).exception.contains(fatal),
+        s"The attempt's exception was ${flows(uniqueTable("fatal_mv")).exception}.")
       // The independent flow completes only if the run keeps scheduling after the fatal error.
       flows(uniqueTable("independent_mv")).result.trySuccess(())
       awaitReport(graphExecution.awaitCompletion())
