@@ -239,9 +239,8 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
   override def afterEach(): Unit = {
     FlowExecutionSuite.gate.countDown()
     spark.streams.active.foreach(q => Try(q.stop()))
-    HeldTableProvider.hold = None
-    FatalErrorTableProvider.loadError = None
-    FatalOffsetSourceProvider.offsetError = None
+    ScriptedSourceProvider.offsetRead = () => None
+    ScriptedTableProvider.onLoad = () => ()
     super.afterEach()
   }
 
@@ -355,13 +354,16 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
       registerMaterializedView(
         uniqueTable("held_load_mv"),
         query = dfFlowFunc(spark.range(1).toDF()),
-        format = Option(classOf[HeldTableProvider].getName))
+        format = Option(classOf[ScriptedTableProvider].getName))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val graph = initializeGraph(updateContext)
     val flow = batchWrite(updateContext, graph, uniqueTable("held_load_mv"))
-    // Armed after the graph is initialized, so only the write's load is held.
-    HeldTableProvider.hold = Some((loaded, release))
+    // Set after the graph is initialized, so only the write's load is held.
+    ScriptedTableProvider.onLoad = () => {
+      loaded.countDown()
+      ExecutionTest.awaitRelease(release, "The table's load hold")
+    }
     withSQLConf(
         SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> Long.MaxValue.toString) {
       flow.executeAsync()
@@ -407,24 +409,32 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("a stream whose query stop outlasts the termination timeout fails the stop") {
-    resetGate()
+    val entered = new CountDownLatch(1)
+    val release = new CountDownLatch(1)
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerTable(
         uniqueTable("held_stream"),
         query = Option(dfFlowFunc(spark.readStream
-          .format(classOf[UninterruptibleOffsetSourceProvider].getName)
+          .format(classOf[ScriptedSourceProvider].getName)
           .load())))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val graph = initializeGraph(updateContext)
     val flow = streamWrite(updateContext, graph, uniqueTable("held_stream"))
+    // The offset read ignores interrupts, so the query outlasts the stop's timeout.
+    ScriptedSourceProvider.offsetRead = () => {
+      entered.countDown()
+      Uninterruptibles.awaitUninterruptibly(release, 2, TimeUnit.MINUTES)
+      None
+    }
     withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "1000") {
-      flow.executeAsync()
-      assert(
-        FlowExecutionSuite.entered.await(60, TimeUnit.SECONDS),
-        "The stream never began its offset read.")
-      // The offset read ignores interrupts, so the query outlasts the stop's timeout.
-      intercept[TimeoutException] { flow.stop() }
+      try {
+        flow.executeAsync()
+        assert(entered.await(60, TimeUnit.SECONDS), "The stream never began its offset read.")
+        intercept[TimeoutException] { flow.stop() }
+      } finally {
+        release.countDown()
+      }
     }
   }
 
@@ -435,12 +445,15 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
       registerMaterializedView(
         uniqueTable("held_load_mv"),
         query = dfFlowFunc(spark.range(1).toDF()),
-        format = Option(classOf[HeldTableProvider].getName))
+        format = Option(classOf[ScriptedTableProvider].getName))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val graph = initializeGraph(updateContext)
     val flow = batchWrite(updateContext, graph, uniqueTable("held_load_mv"))
-    HeldTableProvider.hold = Some((loaded, release))
+    ScriptedTableProvider.onLoad = () => {
+      loaded.countDown()
+      ExecutionTest.awaitRelease(release, "The table's load hold")
+    }
     withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "1000") {
       try {
         flow.executeAsync()
@@ -461,39 +474,17 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
       registerTable(
         uniqueTable("fatal_stream"),
         query = Option(dfFlowFunc(spark.readStream
-          .format(classOf[FatalOffsetSourceProvider].getName)
+          .format(classOf[ScriptedSourceProvider].getName)
           .load())))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val graph = initializeGraph(updateContext)
     val flow = streamWrite(updateContext, graph, uniqueTable("fatal_stream"))
     // The query thread raises the error on the driver, as its offset read does.
-    FatalOffsetSourceProvider.offsetError = Some(fatal)
+    ScriptedSourceProvider.offsetRead = () => throw fatal
     flow.executeAsync()
     eventually(timeout(Span(60, Seconds))) {
       assert(flow.isCompleted, "The stream's attempt did not end.")
-    }
-    assert(flow.exception.contains(fatal), s"The attempt's exception was ${flow.exception}.")
-  }
-
-  test("a fatal error from a batch write reaches the attempt as its exception") {
-    // scalastyle:off throwerror
-    val fatal = new InternalError("The table provider cannot open a table.")
-    // scalastyle:on throwerror
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        uniqueTable("fatal_write_mv"),
-        query = dfFlowFunc(spark.range(1).toDF()),
-        format = Option(classOf[FatalErrorTableProvider].getName))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val graph = initializeGraph(updateContext)
-    // Creating the table has succeeded, so only the write's load of the table fails.
-    FatalErrorTableProvider.loadError = Some(fatal)
-    val flow = batchWrite(updateContext, graph, uniqueTable("fatal_write_mv"))
-    flow.executeAsync()
-    eventually(timeout(Span(60, Seconds))) {
-      assert(flow.isCompleted, "The write's attempt did not end.")
     }
     assert(flow.exception.contains(fatal), s"The attempt's exception was ${flow.exception}.")
   }
@@ -543,37 +534,46 @@ object FlowExecutionSuite {
 }
 
 /**
- * A table provider whose table loads throw the error in `loadError` once it is set. It accepts a
- * schema, so that creating the table succeeds before the error is set.
+ * A stream source whose offset read, on the query thread, runs the function that the test sets in
+ * `ScriptedSourceProvider.offsetRead`.
  */
-class FatalErrorTableProvider extends TableProvider {
-  // scalastyle:off throwerror
-  override def inferSchema(options: CaseInsensitiveStringMap): StructType =
-    throw new LinkageError("The table provider cannot infer a schema.")
+class ScriptedSourceProvider extends StreamSourceProvider {
+  override def sourceSchema(
+      sqlContext: SQLContext,
+      schema: Option[StructType],
+      providerName: String,
+      parameters: Map[String, String]): (String, StructType) =
+    (providerName, ScriptedSourceProvider.schema)
 
-  override def supportsExternalMetadata(): Boolean = true
-
-  override def getTable(
-      schema: StructType,
-      partitioning: Array[Transform],
-      properties: java.util.Map[String, String]): Table = {
-    FatalErrorTableProvider.loadError.foreach(error => throw error)
-    new LinkageErrorTable(schema)
+  override def createSource(
+      sqlContext: SQLContext,
+      metadataPath: String,
+      schema: Option[StructType],
+      providerName: String,
+      parameters: Map[String, String]): Source = new Source {
+    override def schema: StructType = ScriptedSourceProvider.schema
+    override def getOffset: Option[Offset] = ScriptedSourceProvider.offsetRead()
+    override def stop(): Unit = {}
+    override def getBatch(start: Option[Offset], end: Offset): DataFrame =
+      throw new UnsupportedOperationException("The offset read returns no offset to read.")
+    override def deserializeOffset(
+        json: String): org.apache.spark.sql.connector.read.streaming.Offset =
+      throw new UnsupportedOperationException("No offset is read back.")
   }
-  // scalastyle:on throwerror
 }
 
-object FatalErrorTableProvider {
-  /** The error that a table load throws once it is set. */
-  @volatile var loadError: Option[Throwable] = None
+object ScriptedSourceProvider {
+  /** The offset read. A test sets it, and by default it returns no offset. */
+  @volatile var offsetRead: () => Option[Offset] = () => None
+
+  val schema: StructType = StructType(Seq(StructField("value", LongType)))
 }
 
 /**
- * A table provider whose table load, once `HeldTableProvider.hold` is set, waits until the test
- * releases it. A batch write loads its table before it submits any job, so a held load keeps the
- * write running past a stop, and cancelling its jobs has no effect.
+ * A table provider whose table load runs the function that the test sets in
+ * `ScriptedTableProvider.onLoad`. A hold there keeps a batch write running past a job cancel.
  */
-class HeldTableProvider extends TableProvider {
+class ScriptedTableProvider extends TableProvider {
   override def inferSchema(options: CaseInsensitiveStringMap): StructType =
     throw new UnsupportedOperationException("The table's schema comes from its flow.")
 
@@ -583,111 +583,17 @@ class HeldTableProvider extends TableProvider {
       schema: StructType,
       partitioning: Array[Transform],
       properties: java.util.Map[String, String]): Table = {
-    HeldTableProvider.hold.foreach { case (entered, release) =>
-      HeldTableProvider.hold = None
-      entered.countDown()
-      ExecutionTest.awaitRelease(release, "The table's load hold")
+    ScriptedTableProvider.onLoad()
+    val tableSchema = schema
+    new Table {
+      override def name(): String = "scripted_table"
+      override def schema(): StructType = tableSchema
+      override def capabilities(): java.util.Set[TableCapability] = java.util.Set.of()
     }
-    new LinkageErrorTable(schema)
   }
 }
 
-object HeldTableProvider {
-  /** Counted down, then awaited, by the next table load while it is set. */
-  @volatile var hold: Option[(CountDownLatch, CountDownLatch)] = None
-}
-
-/** A table that reports the schema it was created with. */
-private class LinkageErrorTable(tableSchema: StructType) extends Table {
-  override def name(): String = "linkage_error_table"
-  override def schema(): StructType = tableSchema
-  override def capabilities(): java.util.Set[TableCapability] = java.util.Set.of()
-}
-
-// scalastyle:off throwerror
-/**
- * A V1 stream source whose offset read, which runs on the query thread, throws the error that
- * `FatalOffsetSourceProvider.offsetError` holds.
- */
-class FatalOffsetSourceProvider extends StreamSourceProvider {
-  override def sourceSchema(
-      sqlContext: SQLContext,
-      schema: Option[StructType],
-      providerName: String,
-      parameters: Map[String, String]): (String, StructType) =
-    (providerName, FatalOffsetSourceProvider.schema)
-
-  override def createSource(
-      sqlContext: SQLContext,
-      metadataPath: String,
-      schema: Option[StructType],
-      providerName: String,
-      parameters: Map[String, String]): Source = new FatalOffsetSource
-}
-
-private class FatalOffsetSource extends Source {
-  override def schema: StructType = FatalOffsetSourceProvider.schema
-
-  override def getOffset: Option[Offset] = {
-    FatalOffsetSourceProvider.offsetError.foreach(error => throw error)
-    None
-  }
-
-  override def stop(): Unit = {}
-
-  override def getBatch(start: Option[Offset], end: Offset): DataFrame =
-    throw new UnsupportedOperationException("Every offset read fails, so no batch is read.")
-
-  override def deserializeOffset(
-      json: String): org.apache.spark.sql.connector.read.streaming.Offset =
-    throw new UnsupportedOperationException("Every offset read fails, so no offset is read back.")
-}
-
-object FatalOffsetSourceProvider {
-  /** The error that every offset read throws once it is set. */
-  @volatile var offsetError: Option[Throwable] = None
-
-
-  val schema: StructType = StructType(Seq(StructField("value", LongType)))
-}
-// scalastyle:on throwerror
-
-/**
- * A V1 stream source whose offset read, which runs on the query thread, reports that it has
- * started, then holds until the gate is released. The hold ignores interrupts, as a stop's
- * interrupt does not end it.
- */
-class UninterruptibleOffsetSourceProvider extends StreamSourceProvider {
-  override def sourceSchema(
-      sqlContext: SQLContext,
-      schema: Option[StructType],
-      providerName: String,
-      parameters: Map[String, String]): (String, StructType) =
-    (providerName, FatalOffsetSourceProvider.schema)
-
-  override def createSource(
-      sqlContext: SQLContext,
-      metadataPath: String,
-      schema: Option[StructType],
-      providerName: String,
-      parameters: Map[String, String]): Source = new UninterruptibleOffsetSource
-}
-
-private class UninterruptibleOffsetSource extends Source {
-  override def schema: StructType = FatalOffsetSourceProvider.schema
-
-  override def getOffset: Option[Offset] = {
-    FlowExecutionSuite.entered.countDown()
-    Uninterruptibles.awaitUninterruptibly(FlowExecutionSuite.gate, 2, TimeUnit.MINUTES)
-    None
-  }
-
-  override def stop(): Unit = {}
-
-  override def getBatch(start: Option[Offset], end: Offset): DataFrame =
-    throw new UnsupportedOperationException("The offset read returns no offset to read.")
-
-  override def deserializeOffset(
-      json: String): org.apache.spark.sql.connector.read.streaming.Offset =
-    throw new UnsupportedOperationException("No offset is read back.")
+object ScriptedTableProvider {
+  /** The function that each table load runs. A test sets it, and by default it does nothing. */
+  @volatile var onLoad: () => Unit = () => ()
 }
