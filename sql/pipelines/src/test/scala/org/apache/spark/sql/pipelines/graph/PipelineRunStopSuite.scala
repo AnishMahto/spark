@@ -803,6 +803,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         runner.join(2 * 1000)
         assert(runner.isAlive, "runPipeline returned before the run reported.")
       } finally {
+        // The short termination timeout bounds only the window. The stop that follows the release
+        // runs under the default timeout, so the stream's shutdown has no short deadline.
+        spark.conf.unset(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key)
         releaseStart.countDown()
         runner.join(60 * 1000)
         releaseGate()
