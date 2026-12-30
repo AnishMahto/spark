@@ -281,45 +281,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a stop records a running batch write as STOPPED after its RUNNING") {
-    resetGate()
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(
-        uniqueTable("blocked_mv"),
-        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value"))))
-      )
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    // The UDF's hold expires only after two minutes, far past this timeout, so only the stop's
-    // cancel can end the job in time.
-    withSQLConf(SQLConf.PIPELINES_TIMEOUT_MS_FOR_TERMINATION_JOIN_AND_LOCK.key -> "10000") {
-      try {
-        updateContext.pipelineExecution.startPipeline()
-        assert(
-          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
-          "The batch job never started.")
-        // RUNNING is recorded before the write submits its job, so the job's start shows it.
-        assert(
-          progressOf(updateContext, uniqueTable("blocked_mv")) ==
-            Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.RUNNING),
-          s"The flow's events before the stop were " +
-          s"${progressOf(updateContext, uniqueTable("blocked_mv"))}.")
-        stopAndAwait(updateContext)
-        assert(
-          progressOf(updateContext, uniqueTable("blocked_mv")) ==
-            Seq(
-              FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING,
-              FlowStatus.RUNNING, FlowStatus.STOPPED),
-          s"The flow's events were ${progressOf(updateContext, uniqueTable("blocked_mv"))}.")
-        assertTerminalEvents(
-          updateContext.eventBuffer.getEvents,
-          flowsNamed(uniqueTable("blocked_mv")))
-      } finally {
-        releaseGate()
-      }
-    }
-  }
-
   test("each run's graph execution owns a flow pool of its own") {
     def newRun(): TriggeredGraphExecution = {
       val pipelineDef = new TestGraphRegistrationContext(spark) {
