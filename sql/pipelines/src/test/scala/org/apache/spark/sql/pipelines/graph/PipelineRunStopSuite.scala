@@ -696,6 +696,70 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("a fatal error from a stream reaches the run as its cause, and its reader is skipped") {
+    // scalastyle:off throwerror
+    val fatal = new InternalError("The stream cannot run.")
+    // scalastyle:on throwerror
+    val input = newStreamingInput()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerTable(uniqueTable("fatal_stream"), query = Option(dfFlowFunc(input.toDF())))
+      // Reads the failed stream, so it is skipped for the upstream failure.
+      registerMaterializedView(
+        uniqueTable("stream_reader_mv"),
+        query = sqlFlowFunc(spark, s"SELECT * FROM ${uniqueTable("fatal_stream")}"))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val streamAttempts = new AtomicInteger()
+    val streamName = uniqueTable("fatal_stream")
+    val readerName = uniqueTable("stream_reader_mv")
+    // The stream takes the streaming branch of the scheduler's failure path. The retries are
+    // enabled, so a retry of the fatal error would start within a second. A retry completes
+    // immediately, so the run still reports and the attempt count shows the retry.
+    withSQLConf(
+        SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
+        SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
+        SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
+      val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
+        val execution = new FakeFlow(flow.identifier, updateContext)
+        val isStream = flow.identifier == fullyQualifiedIdentifier(streamName)
+        if (isStream && streamAttempts.incrementAndGet() > 1) execution.result.trySuccess(())
+        // A reader that runs completes, so a retried stream still reports, and the count shows it.
+        if (flow.identifier == fullyQualifiedIdentifier(readerName)) execution.result.trySuccess(())
+        execution
+      }
+      awaitCondition("The stream never started.")(flows.contains(streamName))
+      flows(streamName).fail(fatal)
+      // A stream's attempt starts at STARTING, without the PLANNING of a batch write.
+      awaitCondition("The fatal failure was never recorded.")(
+        progressOf(updateContext, streamName) ==
+          Seq(FlowStatus.QUEUED, FlowStatus.STARTING, FlowStatus.FAILED))
+      // The attempt's exception is the fatal error itself, as a stream's attempt carries it.
+      assert(
+        flows(streamName).exception.contains(fatal),
+        s"The attempt's exception was ${flows(streamName).exception}.")
+      awaitReport(graphExecution.awaitCompletion())
+      assert(
+        streamAttempts.get() == 1,
+        s"The fatal error was retried: the stream was attempted ${streamAttempts.get()} times.")
+      val failedFlow = fullyQualifiedIdentifier(streamName).unquotedString
+      assert(
+        terminalReasons.get == Seq(QueryExecutionFailure(failedFlow, 0, Some(fatal))),
+        s"The run reported ${terminalReasons.get}.")
+      val failures = updateContext.eventBuffer.getEvents.filter(e =>
+        e.origin.flowName.contains(failedFlow) && e.details == FlowProgress(FlowStatus.FAILED))
+      assert(
+        failures.map(_.level) == Seq(EventLevel.ERROR),
+        s"The FAILED event was logged at ${failures.map(_.level)}, not once at ERROR.")
+      assert(
+        failures.flatMap(_.error).exists(error =>
+          Iterator.iterate(error)(_.getCause).takeWhile(_ != null).contains(fatal)),
+        "The FAILED event does not carry the fatal error.")
+      assert(
+        progressOf(updateContext, readerName) == Seq(FlowStatus.QUEUED, FlowStatus.SKIPPED),
+        s"The reader's events were ${progressOf(updateContext, readerName)}.")
+    }
+  }
+
   test("a stop returns while a flow's stop is still running") {
     val stopEntered = new CountDownLatch(1)
     val releaseStop = new CountDownLatch(1)
