@@ -120,23 +120,8 @@ class SparkSessionUtilsSuite extends SharedSparkSession {
     }
   }
 
-  test("a rejected override restores the overrides set before it") {
-    val partitionsBefore = spark.conf.getOption(partitionsKey)
-    // A static conf is rejected by RuntimeConfig.set, after the valid key before it is set.
-    intercept[AnalysisException] {
-      SparkSessionUtils.withSqlConf(
-        spark,
-        partitionsKey -> "7",
-        StaticSQLConf.WAREHOUSE_PATH.key -> "unused") {
-        42
-      }
-    }
-    assert(
-      spark.conf.getOption(partitionsKey) == partitionsBefore,
-      "The override set before the rejected one was not restored.")
-  }
-
   test("a restore does not write back a conf that the rejected set never reached") {
+    val partitionsBefore = spark.conf.getOption(partitionsKey)
     val reachedKey = SQLConf.CASE_SENSITIVE.key
     assert(!spark.sessionState.conf.contains(reachedKey))
     intercept[AnalysisException] {
@@ -148,6 +133,10 @@ class SparkSessionUtilsSuite extends SharedSparkSession {
         42
       }
     }
+    // The override set before the rejected one is restored, and the one after it is never written.
+    assert(
+      spark.conf.getOption(partitionsKey) == partitionsBefore,
+      "The override set before the rejected one was not restored.")
     assert(
       !spark.sessionState.conf.contains(reachedKey),
       "A conf that the rejected set never reached was written back.")
