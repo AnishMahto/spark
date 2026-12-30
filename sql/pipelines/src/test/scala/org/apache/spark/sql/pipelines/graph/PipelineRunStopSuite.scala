@@ -50,12 +50,6 @@ object PipelineRunStopSuite {
   /** Counted down by the UDF when it reaches the gate, so a test knows the run is executing. */
   @volatile var entered: CountDownLatch = new CountDownLatch(1)
 
-  /** When set, the next checkpoint directory a run creates is held until its latch is released. */
-  @volatile var holdCheckpointMkdirs: Option[(CountDownLatch, CountDownLatch)] = None
-
-  /** When set, the next checkpoint directory's creation runs this step on the creating thread. */
-  @volatile var checkpointMkdirsStep: Option[() => Unit] = None
-
   /** When set, every task of the test's stream fails, so its query fails. */
   @volatile var failTasks: Boolean = false
   /** Counted down by each overlap test's job as it reaches the overlap gate. */
@@ -63,33 +57,19 @@ object PipelineRunStopSuite {
   /** Holds the overlap test's jobs until the test releases them. */
   @volatile var overlapGate: CountDownLatch = new CountDownLatch(1)
 
-  /** When set, creating a checkpoint directory fails with an interrupt-type I/O error. */
-  @volatile var failCheckpointMkdirsWithInterruptedIO: Boolean = false
+}
 
-  def onMkdirs(path: String): Unit = {
-    if (path.contains("_checkpoints")) {
-      val step = checkpointMkdirsStep
-      checkpointMkdirsStep = None
-      step.foreach(_())
-      holdCheckpointMkdirs.foreach { case (checkpointEntered, release) =>
-        holdCheckpointMkdirs = None
-        checkpointEntered.countDown()
-        ExecutionTest.awaitRelease(release, "The checkpoint directory's hold")
-      }
-    }
+/** A local file system whose checkpoint directory creation runs the function a test sets. */
+class HoldingLocalFileSystem extends RawLocalFileSystem {
+  override def mkdirs(f: org.apache.hadoop.fs.Path): Boolean = {
+    if (f.toString.contains("_checkpoints")) HoldingLocalFileSystem.onCheckpointDir()
+    super.mkdirs(f)
   }
 }
 
-/** A local file system whose checkpoint directories a test can hold. */
-class HoldingLocalFileSystem extends RawLocalFileSystem {
-  override def mkdirs(f: org.apache.hadoop.fs.Path): Boolean = {
-    val checkpointFailure = PipelineRunStopSuite.failCheckpointMkdirsWithInterruptedIO
-    if (checkpointFailure && f.toString.contains("_checkpoints")) {
-      throw new InterruptedIOException("The checkpoint directory's I/O was interrupted.")
-    }
-    PipelineRunStopSuite.onMkdirs(f.toString)
-    super.mkdirs(f)
-  }
+object HoldingLocalFileSystem {
+  /** Runs on the thread that creates a checkpoint directory. A test sets it to hold or to throw. */
+  @volatile var onCheckpointDir: () => Unit = () => ()
 }
 
 class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
@@ -143,6 +123,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
    */
   override def afterEach(): Unit = {
     releaseGate()
+    HoldingLocalFileSystem.onCheckpointDir = () => ()
     spark.streams.active.foreach(q => Try(q.stop()))
     super.afterEach()
   }
@@ -1087,10 +1068,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       "interrupted" -> new InterruptedException("The CANCELED callback was interrupted.")
     ).foreach { case (kind, canceledError) =>
       resetGate()
-      val input = newStreamingInput()
       val updateContext = new TestPipelineUpdateContext(
         spark,
-        streamingPipeline(input, uniqueTable(s"${kind}_stream")).toDataflowGraph,
+        new TestGraphRegistrationContext(spark) {
+          registerMaterializedView(
+            uniqueTable(s"${kind}_mv"),
+            query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value")))))
+        }.toDataflowGraph,
         storageRoot) {
         override val eventCallback: PipelineEvent => Unit = { event =>
           eventBuffer.addEvent(event)
@@ -1103,7 +1087,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       try {
         assert(
           PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
-          "The stream never started.")
+          "The batch job never started.")
         stopAndAwait(updateContext)
         runner.join(60 * 1000)
 
@@ -1120,28 +1104,31 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
   test("interrupting runPipeline stops the run and reports CANCELED to its caller") {
     resetGate()
-    val input = newStreamingInput()
     val canceledError = new RuntimeException("The run was canceled.")
     val updateContext = new TestPipelineUpdateContext(
       spark,
-      streamingPipeline(input, uniqueTable("blocked_stream")).toDataflowGraph,
+      new TestGraphRegistrationContext(spark) {
+        registerMaterializedView(
+          uniqueTable("blocked_mv"),
+          query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value")))))
+      }.toDataflowGraph,
       storageRoot) {
       override val eventCallback: PipelineEvent => Unit = { event =>
         eventBuffer.addEvent(event)
         if (event.details == RunProgress(RunState.CANCELED)) throw canceledError
       }
     }
-    @volatile var streamsActiveAtReturn = true
     @volatile var callerInterruptKept = false
     val (runner, runError) = runInThread {
       try updateContext.pipelineExecution.runPipeline()
       finally {
-        streamsActiveAtReturn = spark.streams.active.nonEmpty
         callerInterruptKept = Thread.currentThread().isInterrupted
       }
     }
     try {
-      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
+      assert(
+        PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+        "The batch job never started.")
       // Spark Connect interrupts the thread of an operation to cancel it.
       runner.interrupt()
       runner.join(60 * 1000)
@@ -1150,28 +1137,20 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(runError.get() eq canceledError, s"runPipeline ended with ${runError.get()}.")
       val states = runStates(updateContext)
       assert(states == Seq(RunState.CANCELED), s"The run reported $states.")
-      // The stream's STOPPED is recorded before the run's CANCELED event.
-      val statusesAtCanceled = progressAtTerminal(updateContext, uniqueTable("blocked_stream"))
-      assert(statusesAtCanceled.contains(FlowStatus.STOPPED), s"At CANCELED: $statusesAtCanceled.")
+      // The write's STOPPED is recorded before the run's CANCELED event.
+      assert(
+        progressAtTerminal(updateContext, uniqueTable("blocked_mv")) ==
+          Seq(
+            FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING,
+            FlowStatus.RUNNING, FlowStatus.STOPPED),
+        s"At CANCELED: ${progressAtTerminal(updateContext, uniqueTable("blocked_mv"))}.")
       assertTerminalEvents(
         updateContext.eventBuffer.getEvents,
-        flowsNamed(uniqueTable("blocked_stream")))
-      assert(!streamsActiveAtReturn, "runPipeline returned while the stream was active.")
+        flowsNamed(uniqueTable("blocked_mv")))
       assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
     } finally {
       releaseGate()
       runner.join(60 * 1000)
-    }
-  }
-
-  /**
-   * A flow whose plan is built only when resolution reaches it, so that a test can hold setup at
-   * that point. Setup has not changed any table or checkpoint by then.
-   */
-  private def heldFlowFunc(hold: () => Unit, input: MemoryStream[Long]): FlowFunction = {
-    FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
-      hold()
-      input.toDF().filter(blockingUdf(col("value"))).logicalPlan
     }
   }
 
@@ -1182,11 +1161,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("a stop before the run starts ends it as CANCELED before any flow starts") {
-    resetGate()
-    val input = newStreamingInput()
     val updateContext = TestPipelineUpdateContext(
       spark,
-      streamingPipeline(input, uniqueTable("blocked_stream")).toDataflowGraph,
+      new TestGraphRegistrationContext(spark) {
+        registerMaterializedView(
+          uniqueTable("unstarted_mv"),
+          query = dfFlowFunc(spark.range(1).toDF()))
+      }.toDataflowGraph,
       storageRoot)
 
     updateContext.pipelineExecution.requestStop()
@@ -1194,24 +1175,19 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
     assert(runStates(updateContext) == Seq(RunState.CANCELED))
     assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
-    assert(spark.streams.active.isEmpty, "A stream started.")
   }
 
   test("a stop during setup is observed at a safe point, and the run ends as CANCELED") {
-    resetGate()
-    val input = newStreamingInput()
     val setupEntered = new CountDownLatch(1)
     val releaseSetup = new CountDownLatch(1)
     val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(
-        uniqueTable("blocked_stream"),
-        query = Option(heldFlowFunc(
-          () => {
-            setupEntered.countDown()
-            ExecutionTest.awaitRelease(releaseSetup, "The setup hold")
-            ()
-          },
-          input)))
+      registerMaterializedView(
+        uniqueTable("held_mv"),
+        query = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+          setupEntered.countDown()
+          ExecutionTest.awaitRelease(releaseSetup, "The setup hold")
+          spark.range(1).logicalPlan
+        })
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val (runner, runError) = runInThread(updateContext.pipelineExecution.runPipeline())
@@ -1225,22 +1201,22 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
       assert(runStates(updateContext) == Seq(RunState.CANCELED))
       assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
-      assert(spark.streams.active.isEmpty, "A stream started.")
     } finally {
       releaseSetup.countDown()
-      releaseGate()
       runner.join(60 * 1000)
     }
   }
 
   test("a stop after the graph is published is observed before any flow starts") {
-    resetGate()
-    val input = newStreamingInput()
     val startEntered = new CountDownLatch(1)
     val releaseStart = new CountDownLatch(1)
     val updateContext = new TestPipelineUpdateContext(
       spark,
-      streamingPipeline(input, uniqueTable("blocked_stream")).toDataflowGraph,
+      new TestGraphRegistrationContext(spark) {
+        registerMaterializedView(
+          uniqueTable("queued_mv"),
+          query = dfFlowFunc(spark.range(1).toDF()))
+      }.toDataflowGraph,
       storageRoot) {
       override lazy val flowProgressEventLogger: FlowProgressEventLogger =
         new FlowProgressEventLogger(eventCallback = eventCallback) {
@@ -1264,18 +1240,12 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(!runner.isAlive, "The run did not return.")
       assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
       assert(runStates(updateContext) == Seq(RunState.CANCELED))
-      val started = flowStatuses(updateContext).filter { status =>
-        status == FlowStatus.STARTING || status == FlowStatus.RUNNING
-      }
-      assert(started.isEmpty, s"A flow started: $started")
-      val queuedStatuses = progressOf(updateContext, uniqueTable("blocked_stream"))
+      val queued = progressOf(updateContext, uniqueTable("queued_mv"))
       assert(
-        queuedStatuses.contains(FlowStatus.SKIPPED),
-        s"The stop did not skip the queued flow: $queuedStatuses.")
-      assert(spark.streams.active.isEmpty, "A stream started.")
+        queued == Seq(FlowStatus.QUEUED, FlowStatus.SKIPPED),
+        s"The stop did not skip the queued flow: $queued.")
     } finally {
       releaseStart.countDown()
-      releaseGate()
       runner.join(60 * 1000)
     }
   }
@@ -1343,9 +1313,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       s"The run's termination reason is ${graphExecution.getRunTerminationReason}.")
   }
 
-  /** A logger whose queueing fails, so a run's graph is published and then its start fails. */
   test("a setup failure after a stop is requested reports CANCELED") {
-    resetGate()
     val setupEntered = new CountDownLatch(1)
     val releaseSetup = new CountDownLatch(1)
     val pipelineDef = new TestGraphRegistrationContext(spark) {
@@ -1370,13 +1338,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(runStates(updateContext) == Seq(RunState.CANCELED), s"${runStates(updateContext)}")
     } finally {
       releaseSetup.countDown()
-      releaseGate()
       runner.join(60 * 1000)
     }
   }
 
   test("a fatal error in setup with a pending stop reports FAILED with its cause") {
-    resetGate()
     val setupEntered = new CountDownLatch(1)
     val releaseSetup = new CountDownLatch(1)
     val pipelineDef = new TestGraphRegistrationContext(spark) {
@@ -1408,14 +1374,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         s"The FAILED event lost its cause: ${failed.map(_.error)}.")
     } finally {
       releaseSetup.countDown()
-      releaseGate()
       runner.join(60 * 1000)
     }
   }
 
   test("a stop before a checkpoint reset leaves the checkpoints and tables unchanged") {
-    resetGate()
-    releaseGate()
     val input = newStreamingInput()
     val resolving = new CountDownLatch(1)
     val releaseResolution = new CountDownLatch(1)
@@ -1492,7 +1455,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
       val checkpointEntered = new CountDownLatch(1)
       val releaseCheckpoint = new CountDownLatch(1)
-      PipelineRunStopSuite.holdCheckpointMkdirs = Some((checkpointEntered, releaseCheckpoint))
+      HoldingLocalFileSystem.onCheckpointDir = () => {
+        checkpointEntered.countDown()
+        ExecutionTest.awaitRelease(releaseCheckpoint, "The checkpoint directory's hold")
+      }
       val fullRefresh = TestPipelineUpdateContext(
         spark, pipeline, root, fullRefreshTables = AllTables)
       val (runner, runError) = runInThread(fullRefresh.pipelineExecution.runPipeline())
@@ -1519,18 +1485,17 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         assert(started.isEmpty, s"A flow started: $started")
       } finally {
         releaseCheckpoint.countDown()
-        PipelineRunStopSuite.holdCheckpointMkdirs = None
+        HoldingLocalFileSystem.onCheckpointDir = () => ()
         runner.join(60 * 1000)
       }
     } finally {
       spark.conf.unset("fs.file.impl")
       spark.conf.unset("fs.file.impl.disable.cache")
-      PipelineRunStopSuite.holdCheckpointMkdirs = None
+      HoldingLocalFileSystem.onCheckpointDir = () => ()
     }
   }
 
   test("an interrupt during resolution ends the run as CANCELED with no flow events") {
-    resetGate()
     // Each held task is confirmed in flight before the interrupt, so the interrupt meets every one.
     val taskCount = 2
     val started = Seq.fill(taskCount)(new CountDownLatch(1))
@@ -1613,20 +1578,16 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("a dry run stopped during resolution reports CANCELED once resolution ends") {
-    resetGate()
-    val input = newStreamingInput()
     val resolutionEntered = new CountDownLatch(1)
     val releaseResolution = new CountDownLatch(1)
     val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(
-        uniqueTable("blocked_stream"),
-        query = Option(heldFlowFunc(
-          () => {
-            resolutionEntered.countDown()
-            ExecutionTest.awaitRelease(releaseResolution, "The resolution hold")
-            ()
-          },
-          input)))
+      registerMaterializedView(
+        uniqueTable("held_mv"),
+        query = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+          resolutionEntered.countDown()
+          ExecutionTest.awaitRelease(releaseResolution, "The resolution hold")
+          spark.range(1).logicalPlan
+        })
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     val (dryRunner, dryRunError) = runInThread(updateContext.pipelineExecution.dryRunPipeline())
@@ -1641,18 +1602,19 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(runStates(updateContext) == Seq(RunState.CANCELED))
     } finally {
       releaseResolution.countDown()
-      releaseGate()
       dryRunner.join(60 * 1000)
     }
   }
 
   test("an exception the CANCELED callback throws reaches the caller of startPipeline") {
-    resetGate()
-    val input = newStreamingInput()
     val canceledError = new RuntimeException("The run was canceled.")
     val updateContext = new TestPipelineUpdateContext(
       spark,
-      streamingPipeline(input, uniqueTable("blocked_stream")).toDataflowGraph,
+      new TestGraphRegistrationContext(spark) {
+        registerMaterializedView(
+          uniqueTable("unstarted_mv"),
+          query = dfFlowFunc(spark.range(1).toDF()))
+      }.toDataflowGraph,
       storageRoot) {
       override val eventCallback: PipelineEvent => Unit = { event =>
         eventBuffer.addEvent(event)
@@ -1665,20 +1627,17 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
     assert(thrown eq canceledError)
     assert(runStates(updateContext) == Seq(RunState.CANCELED))
-    assert(spark.streams.active.isEmpty, "A stream started.")
   }
 
   test("a pending interrupt of the caller ends the run as CANCELED at the next stage") {
-    resetGate()
-    val input = newStreamingInput()
     val resolutions = new AtomicInteger()
     val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerTable(
-        uniqueTable("blocked_stream"),
-        query = Option(FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
+      registerMaterializedView(
+        uniqueTable("counted_mv"),
+        query = FlowAnalysis.createFlowFunctionFromPlanBuilder { _ =>
           resolutions.incrementAndGet()
-          input.toDF().filter(blockingUdf(col("value"))).logicalPlan
-        }))
+          spark.range(1).logicalPlan
+        })
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
 
@@ -1693,7 +1652,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     // The stage that would resolve the graph never started.
     assert(resolutions.get() == 0, "The graph was resolved after the interrupt.")
     assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
-    assert(spark.streams.active.isEmpty, "A stream started.")
   }
 
   test("a checkpoint reset's interrupt-type I/O error, with no caller interrupt, fails the run") {
@@ -1715,7 +1673,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
       // The reset's checkpoint directory fails with an I/O error that reports an interrupt, and
       // nothing interrupts the caller, so the error is an ordinary failure, not an interrupt.
-      PipelineRunStopSuite.failCheckpointMkdirsWithInterruptedIO = true
+      HoldingLocalFileSystem.onCheckpointDir = () =>
+        throw new InterruptedIOException("The checkpoint directory's I/O was interrupted.")
       val fullRefresh = TestPipelineUpdateContext(
         spark, pipeline, root, fullRefreshTables = AllTables)
       fullRefresh.pipelineExecution.runPipeline()
@@ -1729,7 +1688,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       }
       assert(started.isEmpty, s"A flow started: $started")
     } finally {
-      PipelineRunStopSuite.failCheckpointMkdirsWithInterruptedIO = false
+      HoldingLocalFileSystem.onCheckpointDir = () => ()
       spark.conf.unset("fs.file.impl")
       spark.conf.unset("fs.file.impl.disable.cache")
     }
@@ -1764,7 +1723,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           throw new InterruptedException("The caller was interrupted.")
         }
       ).foreach { case (kind, step) =>
-        PipelineRunStopSuite.checkpointMkdirsStep = Some(step)
+        val reached = new AtomicInteger()
+        HoldingLocalFileSystem.onCheckpointDir = () => {
+          reached.incrementAndGet()
+          step()
+        }
         val fullRefresh =
           TestPipelineUpdateContext(spark, pipeline, root, fullRefreshTables = AllTables)
         try {
@@ -1772,18 +1735,16 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
           assert(
             runStates(fullRefresh) == Seq(RunState.CANCELED),
             s"$kind reported ${runStates(fullRefresh)}.")
-          assert(
-            PipelineRunStopSuite.checkpointMkdirsStep.isEmpty,
-            s"$kind never reached the reset.")
+          assert(reached.get() > 0, s"$kind never reached the reset.")
         } finally {
           Thread.interrupted()
-          PipelineRunStopSuite.checkpointMkdirsStep = None
+          HoldingLocalFileSystem.onCheckpointDir = () => ()
         }
       }
     } finally {
       spark.conf.unset("fs.file.impl")
       spark.conf.unset("fs.file.impl.disable.cache")
-      PipelineRunStopSuite.checkpointMkdirsStep = None
+      HoldingLocalFileSystem.onCheckpointDir = () => ()
     }
   }
 
@@ -1806,7 +1767,10 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
 
       val checkpointEntered = new CountDownLatch(1)
       val releaseCheckpoint = new CountDownLatch(1)
-      PipelineRunStopSuite.holdCheckpointMkdirs = Some((checkpointEntered, releaseCheckpoint))
+      HoldingLocalFileSystem.onCheckpointDir = () => {
+        checkpointEntered.countDown()
+        ExecutionTest.awaitRelease(releaseCheckpoint, "The checkpoint directory's hold")
+      }
       val fullRefresh =
         TestPipelineUpdateContext(spark, pipeline, root, fullRefreshTables = AllTables)
       val (runner, runError) = runInThread(fullRefresh.pipelineExecution.runPipeline())
@@ -1824,13 +1788,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         assert(spark.table(tableName).count() > 0L, "The full refresh truncated the table.")
       } finally {
         releaseCheckpoint.countDown()
-        PipelineRunStopSuite.holdCheckpointMkdirs = None
+        HoldingLocalFileSystem.onCheckpointDir = () => ()
         runner.join(60 * 1000)
       }
     } finally {
       spark.conf.unset("fs.file.impl")
       spark.conf.unset("fs.file.impl.disable.cache")
-      PipelineRunStopSuite.holdCheckpointMkdirs = None
+      HoldingLocalFileSystem.onCheckpointDir = () => ()
     }
   }
 
@@ -1996,7 +1960,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       .map(_.level)
   }
 
-  /** Whether a flow's FAILED event carries the cause in the chain of its exceptions. */
   test("a retry limit written with surrounding spaces is read as Spark validated it") {
     val pipelineDef = new TestGraphRegistrationContext(spark) {
       registerMaterializedView(
