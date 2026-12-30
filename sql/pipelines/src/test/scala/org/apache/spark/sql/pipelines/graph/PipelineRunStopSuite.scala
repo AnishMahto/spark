@@ -1048,6 +1048,64 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
+  test("a second interrupt of the caller neither stops again nor ends the wait early") {
+    resetGate()
+    val abortEntered = new CountDownLatch(1)
+    val abortRelease = new CountDownLatch(1)
+    val abortEntries = new AtomicInteger()
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(
+        uniqueTable("held_mv"),
+        query = dfFlowFunc(spark.range(3).toDF("value").filter(blockingUdf(col("value")))))
+    }
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    // The write's abort is held after the stop cancels its job, so the stop is held open.
+    ScriptedCommitProtocol.onAbortJob = () => {
+      abortEntries.incrementAndGet()
+      abortEntered.countDown()
+      ExecutionTest.awaitRelease(abortRelease, "The abort hold")
+    }
+    withSQLConf(SQLConf.FILE_COMMIT_PROTOCOL_CLASS.key -> classOf[ScriptedCommitProtocol].getName) {
+      @volatile var callerInterruptKept = false
+      @volatile var eventsAtReturn = Seq.empty[PipelineEvent]
+      val (runner, runError) = runInThread {
+        try updateContext.pipelineExecution.runPipeline()
+        finally {
+          callerInterruptKept = Thread.currentThread().isInterrupted
+          eventsAtReturn = updateContext.eventBuffer.getEvents
+        }
+      }
+      try {
+        assert(
+          PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS),
+          "The batch job never started.")
+        // The first interrupt ends the caller's wait and requests the stop, which is held.
+        runner.interrupt()
+        assert(abortEntered.await(60, TimeUnit.SECONDS), "The held stop never reached its abort.")
+        // The second interrupt lands while the stop is held, and the caller must keep waiting.
+        // The release follows at once, with no wait, so an early return is caught only when it
+        // happens before the release.
+        runner.interrupt()
+        abortRelease.countDown()
+        runner.join(60 * 1000)
+      } finally {
+        abortRelease.countDown()
+        releaseGate()
+        runner.join(60 * 1000)
+        ScriptedCommitProtocol.onAbortJob = () => ()
+      }
+      assert(!runner.isAlive, "runPipeline did not return after the stop.")
+      assert(runError.get() == null, s"runPipeline failed: ${runError.get()}")
+      assert(abortEntries.get == 1, s"The held stop was entered ${abortEntries.get} times.")
+      // The caller returns after the run's report: the flow's STOPPED, then the run's CANCELED.
+      assert(
+        eventsAtReturn.map(_.details).takeRight(2) ==
+          Seq(FlowProgress(FlowStatus.STOPPED), RunProgress(RunState.CANCELED)),
+        s"The events at return were ${eventsAtReturn.map(_.details)}.")
+      assert(callerInterruptKept, "runPipeline cleared the interrupt of its caller.")
+    }
+  }
+
   test("a stop during setup is observed at a safe point, and the run ends as CANCELED") {
     val setupEntered = new CountDownLatch(1)
     val releaseSetup = new CountDownLatch(1)
