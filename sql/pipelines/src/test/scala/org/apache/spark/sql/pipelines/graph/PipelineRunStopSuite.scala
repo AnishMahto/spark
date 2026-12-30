@@ -597,6 +597,11 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       awaitCondition("The failed flow never ended.")(flows(uniqueTable("failed_mv")).isCompleted)
       stopAndAwait(graphExecution)
       assert(terminalReasons.get == Seq(RunCanceled()), s"The run reported ${terminalReasons.get}.")
+      // The poll never records the failed flow, so the stop's wind-down records its final event.
+      assert(
+        progressOf(updateContext, uniqueTable("failed_mv")) ==
+          Seq(FlowStatus.QUEUED, FlowStatus.PLANNING, FlowStatus.STARTING, FlowStatus.FAILED),
+        s"The failed flow's events were ${progressOf(updateContext, uniqueTable("failed_mv"))}.")
       assert(
         progressOf(updateContext, uniqueTable("queued_mv")) ==
           Seq(FlowStatus.QUEUED, FlowStatus.SKIPPED),
