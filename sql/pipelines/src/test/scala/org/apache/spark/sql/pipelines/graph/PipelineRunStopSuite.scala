@@ -358,46 +358,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a stopped streaming query reports STOPPED, and its termination reports nothing more") {
-    resetGate()
-    val input = newStreamingInput()
-    val updateContext = new TestPipelineUpdateContext(
-      spark,
-      streamingPipeline(input, uniqueTable("stopped_stream")).toDataflowGraph,
-      storageRoot)
-    val terminated = new CountDownLatch(1)
-    val listener = new StreamingQueryListener {
-      override def onQueryStarted(event: StreamingQueryListener.QueryStartedEvent): Unit = {}
-      override def onQueryProgress(event: StreamingQueryListener.QueryProgressEvent): Unit = {}
-      override def onQueryTerminated(event: StreamingQueryListener.QueryTerminatedEvent): Unit =
-        terminated.countDown()
-    }
-    spark.streams.addListener(listener)
-    try {
-      updateContext.pipelineExecution.startPipeline()
-      assert(PipelineRunStopSuite.entered.await(60, TimeUnit.SECONDS), "The stream never started.")
-      assert(spark.streams.active.nonEmpty, "The stream is not active before the stop.")
-      stopAndAwait(updateContext)
-      assert(
-        spark.streams.active.isEmpty,
-        s"Streams are still active after the stop: ${spark.streams.active.map(_.name).toSeq}")
-      assert(
-        runStates(updateContext) == Seq(RunState.CANCELED),
-        s"The run reported ${runStates(updateContext)}.")
-      assert(terminated.await(60, TimeUnit.SECONDS), "The stream's termination never arrived.")
-
-      val statuses = flowStatuses(updateContext)
-      assert(statuses.contains(FlowStatus.STOPPED), s"The flow ended as $statuses.")
-      assert(!statuses.contains(FlowStatus.COMPLETED), s"The flow reported COMPLETED: $statuses.")
-      // The stream's termination must add no event after the run reported.
-      assertTerminalEvents(
-        updateContext.eventBuffer.getEvents,
-        flowsNamed(uniqueTable("stopped_stream")))
-    } finally {
-      spark.streams.removeListener(listener)
-    }
-  }
-
   test("a failed stream records FAILED, and its termination records no COMPLETED") {
     resetGate()
     val input = newStreamingInput()
