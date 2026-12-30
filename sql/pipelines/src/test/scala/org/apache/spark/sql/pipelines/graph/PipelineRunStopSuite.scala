@@ -278,14 +278,23 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   }
 
   test("each run's graph execution owns a flow pool of its own") {
-    def newRun(): TriggeredGraphExecution = {
-      val pipelineDef = new TestGraphRegistrationContext(spark) {
-        registerMaterializedView(uniqueTable("pool_mv"), query = dfFlowFunc(spark.range(1).toDF()))
-      }
-      val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-      new TriggeredGraphExecution(initializeGraph(updateContext), updateContext)
+    val pipelineDef = new TestGraphRegistrationContext(spark) {
+      registerMaterializedView(uniqueTable("pool_mv"), query = dfFlowFunc(spark.range(1).toDF()))
     }
-    assert(!(newRun().flowExecutionPool eq newRun().flowExecutionPool), "Two runs share a pool.")
+    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
+    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
+    val graph = updateContext.unresolvedGraph.resolve(caseSensitive).validate(caseSensitive)
+    val first = new TriggeredGraphExecution(graph, updateContext)
+    val second = new TriggeredGraphExecution(graph, updateContext)
+    assert(!(first.flowExecutionPool eq second.flowExecutionPool), "Two runs share a pool.")
+    // Each pool shuts down once its own run has reported, and not before.
+    first.start()
+    awaitReport(first.awaitCompletion())
+    assert(first.flowExecutionPool.isShutdown, "The first run's pool outlived its report.")
+    assert(!second.flowExecutionPool.isShutdown, "The second run's pool shut down early.")
+    second.start()
+    awaitReport(second.awaitCompletion())
+    assert(second.flowExecutionPool.isShutdown, "The second run's pool outlived its report.")
   }
 
   test("cancelling one run's jobs by its tag leaves a concurrent run's held job running") {
