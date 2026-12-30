@@ -443,6 +443,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(
         failures == Seq(s"Flow '$flowFqn' has failed to stop."),
         s"The FAILED messages were $failures.")
+      assert(
+        failureLevels(updateContext, flowName) == Seq(EventLevel.ERROR),
+        s"The failed stop's FAILED event was logged at ${failureLevels(updateContext, flowName)}.")
       // A stop once the run has ended, as when its session is closed later, changes nothing.
       graphExecution.stop()
       assert(
