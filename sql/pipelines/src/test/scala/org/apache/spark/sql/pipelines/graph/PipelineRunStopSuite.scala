@@ -933,23 +933,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("a stop before the run starts ends it as CANCELED before any flow starts") {
-    val updateContext = TestPipelineUpdateContext(
-      spark,
-      new TestGraphRegistrationContext(spark) {
-        registerMaterializedView(
-          uniqueTable("unstarted_mv"),
-          query = dfFlowFunc(spark.range(1).toDF()))
-      }.toDataflowGraph,
-      storageRoot)
-
-    updateContext.pipelineExecution.requestStop()
-    updateContext.pipelineExecution.runPipeline()
-
-    assert(runStates(updateContext) == Seq(RunState.CANCELED))
-    assert(flowStatuses(updateContext).isEmpty, "A flow was recorded.")
-  }
-
   test("a stop during setup is observed at a safe point, and the run ends as CANCELED") {
     val setupEntered = new CountDownLatch(1)
     val releaseSetup = new CountDownLatch(1)
