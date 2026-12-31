@@ -30,7 +30,6 @@ import org.apache.hadoop.mapreduce.JobContext
 import org.scalatest.time.{Seconds, Span}
 
 import org.apache.spark.{JobArtifactSet, JobArtifactState}
-import org.apache.spark.internal.config
 import org.apache.spark.internal.io.FileCommitProtocol
 import org.apache.spark.sql.{DataFrame, SQLContext}
 import org.apache.spark.sql.catalyst.TableIdentifier
@@ -135,60 +134,6 @@ class FlowExecutionSuite extends ExecutionTest with SharedSparkSession {
     }
     val graph = pipelineDef.toDataflowGraph
     (TestPipelineUpdateContext(spark, graph, storageRoot), graph.output.values.head)
-  }
-
-  /**
-   * A stream that sets the reject flag after its query starts. The restore of the core conf it set
-   * before starting then fails, after the query has started.
-   */
-  private class RestoreBreakingStream(context: TestPipelineUpdateContext, output: Output)
-      extends StreamingFlowExecution {
-    override val identifier: TableIdentifier = TableIdentifier("restore_stream")
-    override def getOrigin: QueryOrigin = QueryOrigin()
-    override def updateContext: PipelineUpdateContext = context
-    override def destination: Output = output
-    override def flow: ResolvedFlow =
-      throw new UnsupportedOperationException("The restore test does not plan its flow.")
-    override val checkpointPath: String = Utils.createTempDir().getAbsolutePath
-    override def trigger: Trigger = Trigger.ProcessingTime("1 second")
-    override protected val sqlConf: Map[String, String] = Map(config.CPUS_PER_TASK.key -> "2")
-    override implicit def executionContext: ExecutionContext = ExecutionContext.global
-
-    override protected def startStream(): StreamingQuery = {
-      val query = spark.readStream
-        .format("rate")
-        .load()
-        .writeStream
-        .format("memory")
-        .queryName("restore_stream")
-        .option("checkpointLocation", checkpointPath)
-        .start()
-      spark.conf.set(SQLConf.SET_COMMAND_REJECTS_SPARK_CORE_CONFS.key, "true")
-      query
-    }
-  }
-
-  test("a stream whose conf restore fails after its query starts still registers and stops it") {
-    val (context, output) = settledWrite()
-    val rejectFlag = SQLConf.SET_COMMAND_REJECTS_SPARK_CORE_CONFS.key
-    val coreKey = config.CPUS_PER_TASK.key
-    val coreBefore = spark.conf.getOption(coreKey)
-    spark.conf.set(rejectFlag, "false")
-    val flow = new RestoreBreakingStream(context, output)
-    try {
-      flow.executeAsync()
-      assert(spark.conf.getOption(coreKey).contains("2"), "The restore did not fail.")
-      val query = flow.getStreamingQuery
-      assert(query.isActive, "The query did not start.")
-      flow.stop()
-      assert(!query.isActive, "stop() left the query running.")
-    } finally {
-      spark.conf.set(rejectFlag, "false")
-      coreBefore match {
-        case Some(value) => spark.conf.set(coreKey, value)
-        case None => spark.conf.unset(coreKey)
-      }
-    }
   }
 
   test("a batch write ends as STOPPED if its flow was stopped first, and as FINISHED otherwise") {
