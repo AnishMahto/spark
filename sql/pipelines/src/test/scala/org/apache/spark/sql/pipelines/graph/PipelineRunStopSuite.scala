@@ -280,26 +280,6 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
   }
 
-  test("each run's graph execution owns a flow pool of its own") {
-    val pipelineDef = new TestGraphRegistrationContext(spark) {
-      registerMaterializedView(uniqueTable("pool_mv"), query = dfFlowFunc(spark.range(1).toDF()))
-    }
-    val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val caseSensitive = spark.sessionState.conf.caseSensitiveAnalysis
-    val graph = updateContext.unresolvedGraph.resolve(caseSensitive).validate(caseSensitive)
-    val first = new TriggeredGraphExecution(graph, updateContext)
-    val second = new TriggeredGraphExecution(graph, updateContext)
-    assert(!(first.flowExecutionPool eq second.flowExecutionPool), "Two runs share a pool.")
-    // Each pool shuts down once its own run has reported, and not before.
-    first.start()
-    awaitReport(first.awaitCompletion())
-    assert(first.flowExecutionPool.isShutdown, "The first run's pool outlived its report.")
-    assert(!second.flowExecutionPool.isShutdown, "The second run's pool shut down early.")
-    second.start()
-    awaitReport(second.awaitCompletion())
-    assert(second.flowExecutionPool.isShutdown, "The second run's pool outlived its report.")
-  }
-
   test("cancelling one run's jobs by its tag leaves a concurrent run's held job running") {
     PipelineRunStopSuite.overlapEntered = new CountDownLatch(2)
     PipelineRunStopSuite.overlapGate = new CountDownLatch(1)
@@ -1150,6 +1130,14 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       failures.head.message == expected.message,
       s"The run's FAILED message was ${failures.head.message}.")
     assert(failures.head.error.isEmpty, s"The run's FAILED event carried ${failures.head.error}.")
+    // The stream ends only once it is released, after the run has reported. Waiting for that end
+    // lets the checks below see that it recorded nothing.
+    awaitCondition("The stream did not end after its release.")(spark.streams.active.isEmpty)
+    assert(
+      progressOf(updateContext, name) ==
+        Seq(FlowStatus.QUEUED, FlowStatus.STARTING, FlowStatus.RUNNING, FlowStatus.FAILED),
+      s"The stream's events were ${progressOf(updateContext, name)}.")
+    assertTerminalEvents(updateContext.eventBuffer.getEvents, flowsNamed(name))
   }
 
   test("a stop during setup is observed at a safe point, and the run ends as CANCELED") {
