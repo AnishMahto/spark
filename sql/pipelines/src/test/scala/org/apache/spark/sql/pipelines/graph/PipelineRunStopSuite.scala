@@ -198,28 +198,28 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       runStates(updateContext).exists(terminal.contains))
   }
 
-  /** Starts a run whose flows are the fakes that `fake` returns; returns the run and its fakes. */
-  private def startWithFakes(
+  /** Starts a run whose flows `heldFlow` builds; returns the run, its outcomes and its flows. */
+  private def startWithHeldFlows(
       updateContext: TestPipelineUpdateContext,
       stopSignal: CountDownLatch = new CountDownLatch(1))(
-      fake: ResolvedFlow => FakeFlow): (
+      heldFlow: ResolvedFlow => HeldFlowExecution): (
       TriggeredGraphExecution,
       AtomicReference[Seq[RunTerminationReason]],
-      TrieMap[String, FakeFlow]) = {
+      TrieMap[String, HeldFlowExecution]) = {
     val reasons = new AtomicReference(Seq.empty[RunTerminationReason])
-    val started = TrieMap[String, FakeFlow]()
+    val started = TrieMap[String, HeldFlowExecution]()
     val graphExecution = new TriggeredGraphExecution(
       initializeGraph(updateContext),
       updateContext,
       onCompletion = reason => reasons.updateAndGet(_ :+ reason),
       stopSignal = stopSignal) {
       override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
-        val execution = fake(flow)
+        val execution = heldFlow(flow)
         updateContext.flowProgressEventLogger.recordStart(execution)
         execution.executeAsync()
         flowExecutions.put(flow.identifier, execution)
         // Published last: a test that sees the flow here finds its start recorded and its attempt
-        // registered, so a poll on the map waits for the start, not for the fake's creation.
+        // registered, so a poll on the map waits for the start, not for the held flow's creation.
         started(flow.identifier.table) = execution
         execution
       }
@@ -415,8 +415,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         registerTable(flowName, query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
       }
       val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-      val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
-        new FakeFlow(flow.identifier, updateContext, onStop = () => throw stopError)
+      val (graphExecution, terminalReasons, flows) = startWithHeldFlows(updateContext) { flow =>
+        new HeldFlowExecution(flow.identifier, updateContext, onStop = () => throw stopError)
       }
       awaitCondition("The flow never started.")(flows.contains(flowName))
       stopAndAwait(graphExecution)
@@ -443,7 +443,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       assert(
         terminalReasons.get == Seq(expected),
         s"A stop after the report changed the reported reasons: ${terminalReasons.get}.")
-      // The fake's attempt ends after the report, and its end adds no flow event.
+      // The held flow's attempt ends after the report, and its end adds no flow event.
       flows(flowName).result.trySuccess(())
       awaitCondition(s"The flow $kind never ended.")(flows(flowName).isCompleted)
       assert(
@@ -470,8 +470,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       }
     }
     val (graphExecution, terminalReasons, flows) =
-      startWithFakes(updateContext, stopSignal) { flow =>
-        new FakeFlow(flow.identifier, updateContext)
+      startWithHeldFlows(updateContext, stopSignal) { flow =>
+        new HeldFlowExecution(flow.identifier, updateContext)
       }
     awaitCondition("The stream never started.")(flows.contains(uniqueTable("completed_stream")))
     held = true
@@ -503,7 +503,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "1",
         SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "3600",
         SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "3600") {
-      val (graphExecution, terminalReasons, _) = startWithFakes(updateContext) { _ =>
+      val (graphExecution, terminalReasons, _) = startWithHeldFlows(updateContext) { _ =>
         throw new IllegalStateException("The flow failed to start.")
       }
       // The stop comes once the flow's failure is recorded, so the flow is waiting to be retried.
@@ -581,8 +581,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         }
       }
       val (graphExecution, terminalReasons, flows) =
-        startWithFakes(updateContext, stopSignal) { flow =>
-          new FakeFlow(flow.identifier, updateContext)
+        startWithHeldFlows(updateContext, stopSignal) { flow =>
+          new HeldFlowExecution(flow.identifier, updateContext)
         }
       awaitCondition("The failed flow never started.")(flows.contains(uniqueTable("failed_mv")))
       // The scheduler must be in its poll wait before the failure, or it would record the failure
@@ -621,9 +621,9 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         registerTable(flowName, query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
       }
       val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-      val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
+      val (graphExecution, terminalReasons, flows) = startWithHeldFlows(updateContext) { flow =>
         val result = Promise[Unit]()
-        new FakeFlow(flow.identifier, updateContext, result = result, onStop = () => {
+        new HeldFlowExecution(flow.identifier, updateContext, result = result, onStop = () => {
           if (endsAttemptFirst) result.trySuccess(())
           // scalastyle:off throwerror
           throw new InternalError("The flow cannot be stopped.")
@@ -664,8 +664,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
         SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
         SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
-      val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
-        val execution = new FakeFlow(flow.identifier, updateContext)
+      val (graphExecution, terminalReasons, flows) = startWithHeldFlows(updateContext) { flow =>
+        val execution = new HeldFlowExecution(flow.identifier, updateContext)
         val isFatalFlow = flow.identifier == fullyQualifiedIdentifier(uniqueTable("fatal_mv"))
         if (isFatalFlow && fatalAttempts.incrementAndGet() > 1) execution.result.trySuccess(())
         if (flow.identifier == fullyQualifiedIdentifier(uniqueTable("after_independent_mv"))) {
@@ -742,8 +742,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
         SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
         SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
-      val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
-        val execution = new FakeFlow(flow.identifier, updateContext)
+      val (graphExecution, terminalReasons, flows) = startWithHeldFlows(updateContext) { flow =>
+        val execution = new HeldFlowExecution(flow.identifier, updateContext)
         val isStream = flow.identifier == fullyQualifiedIdentifier(streamName)
         if (isStream && streamAttempts.incrementAndGet() > 1) execution.result.trySuccess(())
         // A reader that runs completes, so a retried stream still reports, and the count shows it.
@@ -792,8 +792,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         query = Option(dfFlowFunc(spark.readStream.format("rate").load())))
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
-    val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
-      new FakeFlow(flow.identifier, updateContext, onStop = () => {
+    val (graphExecution, terminalReasons, flows) = startWithHeldFlows(updateContext) { flow =>
+      new HeldFlowExecution(flow.identifier, updateContext, onStop = () => {
         stopEntered.countDown()
         ExecutionTest.awaitRelease(releaseStop, "The flow's stop hold")
       })
@@ -816,7 +816,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
   test("the scheduler reports only after a flow's stop returns") {
     val stopEntered = new CountDownLatch(1)
     val releaseStop = new CountDownLatch(1)
-    val flows = TrieMap[String, FakeFlow]()
+    val flows = TrieMap[String, HeldFlowExecution]()
     @volatile var stopReturned = false
     @volatile var stopReturnedAtReport: Option[Boolean] = None
     val pipelineDef = new TestGraphRegistrationContext(spark) {
@@ -830,7 +830,7 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
       updateContext,
       onCompletion = _ => stopReturnedAtReport = Some(stopReturned)) {
       override def planAndStartFlow(flow: ResolvedFlow): FlowExecution = {
-        val execution = new FakeFlow(flow.identifier, updateContext, onStop = () => {
+        val execution = new HeldFlowExecution(flow.identifier, updateContext, onStop = () => {
           stopEntered.countDown()
           ExecutionTest.awaitRelease(releaseStop, "The flow's stop hold")
         }) {
@@ -1241,8 +1241,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     // A negative poll interval fails the scheduler's loop after it starts the flow, so the run
     // winds down with its outcome already decided as FAILED.
     withSQLConf(SQLConf.PIPELINES_STREAM_STATE_POLLING_INTERVAL.key -> "-1") {
-      val (graphExecution, terminalReasons, _) = startWithFakes(updateContext) { flow =>
-        new FakeFlow(flow.identifier, updateContext, onStop = () => {
+      val (graphExecution, terminalReasons, _) = startWithHeldFlows(updateContext) { flow =>
+        new HeldFlowExecution(flow.identifier, updateContext, onStop = () => {
           stopEntered.countDown()
           ExecutionTest.awaitRelease(releaseStop, "The flow's stop hold")
         })
@@ -1752,8 +1752,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     val stopsEntered = new CountDownLatch(flowCount)
     val releaseStops = new CountDownLatch(1)
     withSQLConf(SQLConf.PIPELINES_MAX_CONCURRENT_FLOWS.key -> (flowCount + 3).toString) {
-      val (graphExecution, _, _) = startWithFakes(updateContext) { flow =>
-        new FakeFlow(flow.identifier, updateContext, onStop = () => {
+      val (graphExecution, _, _) = startWithHeldFlows(updateContext) { flow =>
+        new HeldFlowExecution(flow.identifier, updateContext, onStop = () => {
           stopsEntered.countDown()
           ExecutionTest.awaitRelease(releaseStops, "The stop hold")
         })
@@ -1790,8 +1790,8 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     }
     val updateContext = TestPipelineUpdateContext(spark, pipelineDef.toDataflowGraph, storageRoot)
     withSQLConf(SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "0") {
-      val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
-        new FakeFlow(flow.identifier, updateContext)
+      val (graphExecution, terminalReasons, flows) = startWithHeldFlows(updateContext) { flow =>
+        new HeldFlowExecution(flow.identifier, updateContext)
       }
       awaitCondition("The flows never started.")(
         flows.contains(uniqueTable("failed_mv")) && flows.contains(uniqueTable("held_mv")))
@@ -1890,12 +1890,12 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
     withSQLConf(
         SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
         SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
-      val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
+      val (graphExecution, terminalReasons, flows) = startWithHeldFlows(updateContext) { flow =>
         // The first attempt fails to start, and the retry reads the retry limit.
         if (attempts.incrementAndGet() == 1) {
           throw new IllegalStateException("The flow failed to start.")
         }
-        val execution = new FakeFlow(flow.identifier, updateContext)
+        val execution = new HeldFlowExecution(flow.identifier, updateContext)
         execution
       }
       awaitCondition("The retry never started.")(flows.contains(uniqueTable("spaced_mv")))
@@ -1925,13 +1925,13 @@ class PipelineRunStopSuite extends ExecutionTest with SharedSparkSession {
         SQLConf.PIPELINES_MAX_FLOW_RETRY_ATTEMPTS.key -> "2",
         SQLConf.PIPELINES_WATCHDOG_MIN_RETRY_TIME_IN_SECONDS.key -> "1",
         SQLConf.PIPELINES_WATCHDOG_MAX_RETRY_TIME_IN_SECONDS.key -> "1") {
-      val (graphExecution, terminalReasons, flows) = startWithFakes(updateContext) { flow =>
+      val (graphExecution, terminalReasons, flows) = startWithHeldFlows(updateContext) { flow =>
         // The first attempt's start is interrupted, and its retry starts.
         if (flow.identifier == fullyQualifiedIdentifier(uniqueTable("interrupted_mv")) &&
             attempts.incrementAndGet() == 1) {
           throw new InterruptedException("The startup was interrupted.")
         }
-        val execution = new FakeFlow(flow.identifier, updateContext)
+        val execution = new HeldFlowExecution(flow.identifier, updateContext)
         execution
       }
       awaitCondition("The flow never started.")(flows.contains(uniqueTable("interrupted_mv")))

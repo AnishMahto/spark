@@ -21,11 +21,16 @@ import scala.concurrent.{ExecutionContext, Future, Promise}
 import org.apache.spark.sql.catalyst.TableIdentifier
 
 /**
- * A flow whose attempt the test controls. The attempt ends when `result` completes, so an
- * uncompleted `result` is a held flow. A stop runs `onStop` first, and the attempt ends only if
- * `onStop` returns, so a stop that throws leaves the flow running.
+ * A flow execution that the test holds. Once started, its attempt keeps running, with no query or
+ * write behind it, until `result` completes, and only the test completes it:
+ *  - by completing `result` itself;
+ *  - by calling `fail`, which completes it with an error;
+ *  - by stopping the flow, directly or by stopping or failing the run. A stop runs `onStop` and
+ *    then completes `result`, so the attempt stays held while `onStop` blocks, and if it throws.
+ *
+ * The attempt reports itself as a stream.
  */
-class FakeFlow(
+class HeldFlowExecution(
     val identifier: TableIdentifier,
     val updateContext: PipelineUpdateContext,
     onStop: () => Unit = () => (),
